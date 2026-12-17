@@ -1,5 +1,15 @@
 # Mavericks Surf Lab
 
+<p align="center">
+  <a href="https://willkessler.github.io/mavericks_sim/"><img src="https://img.shields.io/badge/%E2%96%B6%20TRY%20IT%20OUT-Open%20the%20live%20sim-0fb5a8?style=for-the-badge" alt="Try it out: open the live sim" height="48"></a>
+</p>
+
+<h2 align="center"><a href="https://willkessler.github.io/mavericks_sim/">▶ TRY IT OUT: run the live sim in your browser</a></h2>
+
+<p align="center"><i>Nothing to install. Press Watch once the swell has spun up, then give it a minute or two: the tow team waits for a set, as they would on the day. Drag to fly around the surfer, 0 for the director's cameras, M to take the board yourself.</i></p>
+
+[![The sim in action, with its own captions: a jet ski tows the surfer onto a 28 ft face; from a drone, he lets go of the rope and drops in as the wave starts to break; the face stands up behind him while the ski peels off over the shoulder; he runs out ahead of it with Pillar Point behind; then, on a bigger wave, he loses his balance in the whitewater while the ski circles outside. Click to open the live sim.](media/hero.webp)](https://willkessler.github.io/mavericks_sim/)
+
 A physical simulation of big-wave surfing at Mavericks (Pillar Point, Half Moon Bay), in the browser with Three.js. The aim is to simulate real conditions and real riding, not to make a game.
 
 - **Reef:** NOAA NCEI seafloor survey (DEM_all mosaic) for the Mavericks box. Pillar Point, the bluffs and the harbor come from the same survey.
@@ -13,6 +23,9 @@ A physical simulation of big-wave surfing at Mavericks (Pillar Point, Half Moon 
 - **Expert (riding):** It reads sets and predicts where each wave will peak along its crest, and the tow ski puts him on the face a learned distance off that peak. He drops, bottom-turns and trims ahead of the whitewater avalanche, then kicks out into the channel and is picked up by the water patrol ski's rescue sled.
 - **Learning:** after every attempt he adjusts how deep he sits. A missed wave or a short ride sends him deeper; a quick wipeout makes him back off; a good ride makes him push a little deeper. He also learns the **lineup**: he watches where sets actually break and moves his waiting spot there. Both are kept per viewer in localStorage under `mav.expert.v2`.
 
+## Run it
+[Run it live](https://willkessler.github.io/mavericks_sim/), or build it yourself. Every push to `main` is built and published to GitHub Pages by `.github/workflows/pages.yml`.
+
 ```
 npm install
 npm test          # headless solver + board checks
@@ -20,7 +33,7 @@ npm run build     # dist/index.html, one self-contained file (worker + DEM inlin
 node test/expert-test.mjs 6 3          # 6 min of the expert, swell seed 3: waves, rides, wipeouts
 node test/strip.mjs 60 3 out.png       # top-down contact sheet of how sets break on the reef
 ```
-URL options: `?warp=40` pre-runs the ocean for 40 s. `?manual` starts with you on the board. `?day=2026-11-14` loads that day's buoy conditions.
+URL options, which also work on the live page ([Nov 14, 2026](https://willkessler.github.io/mavericks_sim/?day=2026-11-14)): `?warp=40` pre-runs the ocean for 40 s. `?manual` starts with you on the board. `?day=2026-11-14` loads that day's buoy conditions.
 
 ## Watching / controls
 The default camera is an auto director that cuts between real vantage points. You can drag at any time to orbit the surfer live (the wheel zooms, and 0 returns to the director).
