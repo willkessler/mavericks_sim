@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mavericks Surf Lab</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #9fb4c6; font: 13px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; color: #fff; }
+  #c { display: block; width: 100vw; height: 100vh; }
+  .panel { position: fixed; background: rgba(6, 16, 24, 0.55); border-radius: 8px; padding: 8px 10px; pointer-events: none; }
+  #title { top: 14px; left: 16px; background: none; padding: 0; text-shadow: 0 1px 6px rgba(0,0,0,.55); }
+  #title .t { font-size: 15px; font-weight: 700; letter-spacing: .14em; text-transform: uppercase; }
+  #title .s { font-size: 12px; opacity: .85; margin-top: 2px; }
+  #title .shot { font-size: 11px; opacity: .65; text-transform: uppercase; letter-spacing: .1em; margin-top: 6px; }
+  #captions { position: fixed; left: 50%; bottom: 9%; transform: translateX(-50%); width: min(760px, 86vw); display: flex; flex-direction: column; align-items: center; gap: 6px; pointer-events: none; }
+  .cap { font-size: 19px; font-weight: 600; text-align: center; text-shadow: 0 2px 10px rgba(0,0,0,.75), 0 0 2px rgba(0,0,0,.6); transition: opacity .4s; }
+  .cap.wipe { color: #ffd2c4; font-size: 21px; }
+  .cap.set { color: #fff2c8; }
+  .cap.go { color: #d9f6ff; }
+  .cap.warn { color: #ffe08a; }
+  #inst { top: 70px; left: 16px; min-width: 170px; }
+  #inst .lab { opacity: 0.6; font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; }
+  #inst .row { display: flex; gap: 14px; }
+  #balwrap { margin-top: 6px; width: 110px; height: 5px; border-radius: 3px; background: rgba(255,255,255,0.18); position: relative; }
+  #bal { position: absolute; left: 52px; top: -2px; width: 6px; height: 9px; border-radius: 2px; background: #fff; }
+  #mapp { bottom: 28px; right: 14px; padding: 6px; }
+  #map { display: block; width: 180px; height: auto; border-radius: 4px; image-rendering: auto; }
+  #help { bottom: 28px; left: 14px; font-size: 12px; }
+  #help b { display: inline-block; min-width: 64px; color: #9fe8ff; font-weight: 600; }
+  #stats { position: fixed; bottom: 8px; right: 14px; font-size: 10px; opacity: 0.55; text-shadow: 0 1px 2px #000; pointer-events: none; }
+  #start { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: radial-gradient(ellipse at center, rgba(5,20,30,.45), rgba(5,20,30,.85)); cursor: pointer; z-index: 5; }
+  #start .card { max-width: 560px; padding: 28px 32px; border-radius: 14px; background: rgba(8, 24, 34, 0.82); box-shadow: 0 20px 60px rgba(0,0,0,.4); line-height: 1.5; }
+  #start h1 { margin: 0 0 6px; font-size: 28px; letter-spacing: -0.3px; }
+  #start p { opacity: .86; margin: 8px 0; }
+  #start .go { margin-top: 14px; display: inline-block; padding: 9px 18px; border-radius: 8px; background: #e9f4f8; color: #06202b; font-weight: 700; }
+  #loading { display: inline-block; margin-left: 14px; font-size: 13px; opacity: .75; vertical-align: middle; }
+  #start .go.wait { opacity: .35; pointer-events: none; }
+  .lil-gui.root { position: fixed; top: 10px; right: 10px; --width: 260px; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="title" class="panel">
+  <div class="t">Mavericks</div>
+  <div class="s">Pillar Point, Half Moon Bay · <span id="who">Expert riding</span></div>
+  <div class="shot" id="shot"></div>
+</div>
+<div id="captions"></div>
+<div id="inst" class="panel" style="display:none">
+  <div class="row"><div><div class="lab">Speed</div><div id="speed">–</div></div><div><div class="lab">Face here</div><div id="face">–</div></div><div><div class="lab">Phase</div><div id="phase">–</div></div></div>
+  <div class="lab" style="margin-top:6px">Balance</div><div id="balwrap"><div id="bal"></div></div>
+  <div class="lab" style="margin-top:6px">Offshore buoy</div><canvas id="buoy" width="160" height="40"></canvas>
+</div>
+<div id="mapp" class="panel"><canvas id="map"></canvas></div>
+<div id="help" class="panel" style="display:none">
+  <div><b>Drag</b> fly around the surfer (wheel zooms) · <b>0</b> back to the director</div>
+  <div><b>1–9</b> front drone, chase, shoulder, POV, photographer, channel boat, Pillar Point bluff (spectators), overhead drone, free</div>
+  <div><b>Q</b> hold to look back over your shoulder</div>
+  <div><b>M</b> take over the board / hand it back</div>
+  <div><b>W A S D</b> paddle · steer (rail) · lean back</div>
+  <div><b>Space</b> pop up &nbsp; <b>Shift</b> duck dive &nbsp; <b>T</b> tow</div>
+  <div><b>I</b> instruments &nbsp; <b>N</b> chart &nbsp; <b>X</b> reef depth &nbsp; <b>P</b> pause &nbsp; <b>G</b> conditions</div>
+</div>
+<div id="stats"></div>
+<div id="start"><div class="card">
+  <h1>Mavericks</h1>
+  <p>A physical simulation of the break off Pillar Point. The reef is NOAA's surveyed seafloor. The swell comes from a spectrum of long-period components, so no two sets are alike, and the waves are solved with Boussinesq shallow-water physics as they stand up on the rock.</p>
+  <p>An expert tow team works the outside peak. The surfer has the same board, the same balance limits and the same water as anyone, and sometimes the ocean wins.</p>
+  <p style="opacity:.7;font-size:12px">Drag to fly the camera around the surfer at any time (<b>0</b> returns to the director). <b>H</b> controls · <b>M</b> take the board yourself.</p>
+  <div class="go" id="go">Watch</div><div id="loading">Loading…</div>
+</div></div>
+<script>/*__BUNDLE__*/</script>
+</body>
+</html>

@@ -1,0 +1,80 @@
+# Mavericks Surf Lab
+
+A physical simulation of big-wave surfing at Mavericks (Pillar Point, Half Moon Bay), in the browser with Three.js. The aim is to simulate real conditions and real riding, not to make a game.
+
+- **Reef:** NOAA NCEI seafloor survey (DEM_all mosaic) for the Mavericks box. Pillar Point, the bluffs and the harbor come from the same survey.
+- **Swell:** 12 long-period components with directional spread. No two sets are alike, and lulls and sets come from interference, not a script.
+- **Real days:** the "Real day (NOAA buoys)" panel replays recorded conditions hour by hour (e.g. **Nov 14, 2026**, ~7 m @ 19–21 s from the WNW). It uses NDBC 46026 (San Francisco) for waves, because 46012 currently reports no directional or spectral wave data, and 46012 Half Moon Bay for wind. It sets the swell spectrum, the chop from the wind, and the sun position and light for that hour. These are replays of recorded hours, not live data. When the buoy gives only summary numbers, the spectrum is rebuilt as a narrow long-period groundswell peak. Each component gets its own irregular frequency, so sets arrive at irregular intervals instead of a perfect ~4-minute beat. Open one directly with `?day=2026-11-14`, or load any NDBC realtime files (`.txt`, `.spec`, `.data_spec`, `.swdir`, `.swr1`) with "load NDBC buoy files…". The realtime feed only keeps 45 days, so the rows are archived in `tools/buoy/` and `tools/make_days.py` rebuilds `src/data/days.js`.
+- **Simulated patch vs open ocean:** the solver covers 900 × 2000 m at 3 m resolution. It reaches 1.5 km upstream of the peak, so the offshore ridge that focuses swell onto Mavericks (the "lens") is inside the simulation. The peak is where the NOAA chart and the published coordinates put it, not where a smaller box happened to break waves. Outside it the ocean is the same swell evaluated analytically, with no reef and no breaking. The sim's outer 25 cells blend into that analytic swell, so there's no step or shading seam at the boundary.
+- **Waves:** Boussinesq shallow-water solver (Madsen–Sørensen enhanced dispersion) in a Web Worker. Swells keep their shape in deep water and stand up on the rock. Breaking happens on a steepness test or a height-to-depth test. Broken water forms a roller with dissipation, foam, whitewater and spray.
+- **Surfer:** a rigid board with point-sampled hydrodynamics: buoyancy, planing lift, rail and fin side forces, and pickup by fast surface water near steep crests. The rider has balance limits based on apparent gravity. Wipeouts come out of the physics: buried by the lip, pearling, caught rail, thrown, and multi-wave hold-downs.
+- **Expert:** a controller that only uses the board's inputs. The tow team waits together on the ski and sled outside the peak, reads each set, and often lets the first wave go for a bigger one behind it. The driver swings around and launches as the wave arrives, then winds up to wave speed. Between waves the ski comes straight back in a lull, but runs out through the deep channel when a set is coming.
+- **The ski** is a vehicle, not a prop. It has thrust and braking limits, a turn rate that depends on speed, drift, and whitewater that bogs it down and shoves it shoreward. It pulls the surfer on a 13 m rope, so the tow is a rope force on the board physics. After the whip the driver peels off over the shoulder and shadows the ride from outside. On a fall he races in between waves, or holds off if the next one would land on them both. The surfer grabs the sled, gets dragged out of the impact zone, then climbs up behind the driver.
+- **Expert (riding):** It reads sets and predicts where each wave will peak along its crest, and the tow ski puts him on the face a learned distance off that peak. He drops, bottom-turns and trims ahead of the whitewater avalanche, then kicks out into the channel and is picked up by the water patrol ski's rescue sled.
+- **Learning:** after every attempt he adjusts how deep he sits. A missed wave or a short ride sends him deeper; a quick wipeout makes him back off; a good ride makes him push a little deeper. He also learns the **lineup**: he watches where sets actually break and moves his waiting spot there. Both are kept per viewer in localStorage under `mav.expert.v2`.
+
+```
+npm install
+npm test          # headless solver + board checks
+npm run build     # dist/index.html, one self-contained file (worker + DEM inlined)
+node test/expert-test.mjs 6 3          # 6 min of the expert, swell seed 3: waves, rides, wipeouts
+node test/strip.mjs 60 3 out.png       # top-down contact sheet of how sets break on the reef
+```
+URL options: `?warp=40` pre-runs the ocean for 40 s. `?manual` starts with you on the board. `?day=2026-11-14` loads that day's buoy conditions.
+
+## Watching / controls
+The default camera is an auto director that cuts between real vantage points. You can drag at any time to orbit the surfer live (the wheel zooms, and 0 returns to the director).
+
+- lineup view, looking out to sea for sets
+- tow ski side view
+- water photographer on the shoulder
+- chase
+- channel boat
+- the Pillar Point cliff, on a long lens
+- drone in front of the wave (high, slowly swinging around)
+- overhead circling drone
+
+Keys:
+
+| Key | Action |
+|---|---|
+| 0 / C | auto director / cycle cameras |
+| 1–8 | pick a camera |
+| Q | look back over your shoulder |
+| M | take the board yourself / hand it back |
+| W A S D | paddle, rail, lean |
+| Space | pop up |
+| Shift | duck dive |
+| T | tow |
+| I | instruments |
+| N | top-down chart |
+| X | reef depth contours |
+| G | conditions panel (swell size, period, direction, spread, wind, tow/paddle) |
+
+## Layout
+```
+tools/import_dem.py     NOAA DEM -> sim frame (swell-aligned, peak placement) -> src/data/mavericks_dem.js
+tools/make_days.py      archived NDBC rows (tools/buoy/) -> src/data/days.js
+tools/resample_big.py   big-box resample used to find where the solver breaks the biggest waves (test/bigsim.mjs)
+src/sim/                pure JS, runs in node and in the worker
+  ski.js                jet ski dynamics (thrust, turn rate vs speed, drift, whitewater), pursuit driving
+  buoy.js               NDBC parsing, spectrum (or JONSWAP rebuilt from summary params) -> swell components, wind, sun
+  bathymetry.js         DEM depth (boundary bands blended to a regional slope) | parametric fallback
+  swell.js              spectral wavemaker; Boussinesq dispersion relation for the boundary/far field
+  swe.js                solver: staggered grid, semi-Lagrangian advection, upwind flux, dispersion (tridiagonal
+                        per row/column), breaking, roller dissipation, slope limiter, surface velocity, foam
+  board.js              board + rider physics, balance, wipeouts, hold-downs, ski sled
+  expert.js             the expert surfer (reads the ocean, drives board.input)
+  surface.js            lip-throw displacement + normals for rendering
+src/render/             water + far-ocean shaders, wake ribbons (board and ski), sky, DEM terrain, spray/whitewater, rider rig, jet ski,
+                        director cameras, minimap
+```
+
+## Honest limits / next steps
+1. **No real overhang.** The pitching lip and barrel are drawn with vertex displacement, so the physics has no tube. Next: a lip-sheet model the board and rider can be inside of.
+2. **The rider is a mass plus a balance model**, drawn as a posed rig. Next: an articulated ragdoll, plus a learned balance policy, so falls and tumbles are fully physical.
+3. **Wind** only drives spray. Next: surface stress, and offshore wind holding up the face.
+4. **The domain is 900 × 2000 m at 3 m** (300 × 666 cells), stepped at 40 Hz. The water mesh interpolates between solver frames. In node the solver takes ~25 ms per step. Next: a WebGPU compute port for 1–1.5 m cells near the peak.
+6. **Wave size is depth-limited on the reef.** On this chart the peak sits in 13–16 m of water, so set crests top out around 9–10 m (faces of roughly 45–55 ft) before they break. Larger offshore forcing makes the solver unstable rather than moving the break out to the deeper outer bowl. Getting 70–100 ft days needs a better breaking model (or a finer grid) in 20–25 m water.
+7. **Bores saturate at 0.75 × depth.** The excess is dropped as roller/spray. On the biggest synthetic sets this caps crests at ~20 m in the 25 m-deep channel.
+5. **The expert is hand-built and imperfect.** Tow-in works on many set waves, and paddle-in is rarely successful. That's partly realistic and partly tuning. A learned policy would be the honest next step.

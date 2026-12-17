@@ -1,0 +1,69 @@
+// Wave solver worker. Main thread sends {type:'step', n, dt, buf}; worker advances
+// n steps, writes all field layers into buf (transferable), and posts it back.
+import { DOMAIN } from './config.js';
+import { buildDepthGrid, BASE, REEF } from './bathymetry.js';
+import { Swell } from './swell.js';
+import { SWE } from './swe.js';
+import { SurfaceBuilder } from './surface.js';
+import { viewsOf } from './fields.js';
+
+export function createSimCore(opts = {}) {
+  const depth = buildDepthGrid(opts.seed ?? 7);
+  const swell = new Swell(opts.swell || {});
+  const sim = new SWE(depth, swell, opts.swe || {});
+  const surf = new SurfaceBuilder();
+  const N = DOMAIN.NX * DOMAIN.NZ;
+  return {
+    sim, swell, surf, depth, N,
+    step(n, dt) { const t0 = performance.now(); for (let i = 0; i < n; i++) sim.step(dt); return performance.now() - t0; },
+    write(buf) {
+      const v = viewsOf(buf, N);
+      v.eta.set(sim.eta); v.etaPrev.set(sim.etaPrev); v.uc.set(sim.uc); v.vc.set(sim.vc); v.su.set(sim.su); v.sv.set(sim.sv); v.brk.set(sim.brk); v.foam.set(sim.foam);
+      surf.build(sim, v);
+    },
+    setSwell(p) { Object.assign(swell.params, p); swell.build(); sim.rebuildSwell(); },
+    buoy() { return sim.sample(0, DOMAIN.LZ / 2 - 60).eta; },
+    // aerated water stirred up by hulls (board and ski wakes): flat list x,z,amount
+    addFoam(list) {
+      const { NX, NZ, DX, W, LZ } = DOMAIN, f = sim.foam;
+      for (let q = 0; q < list.length; q += 3) {
+        const fi = (list[q] + W / 2) / DX - 0.5, fj = (list[q + 1] + LZ / 2) / DX - 0.5, a = list[q + 2];
+        const i0 = Math.floor(fi), j0 = Math.floor(fj), ti = fi - i0, tj = fj - j0;
+        for (const [di, dj, wgt] of [[0, 0, (1 - ti) * (1 - tj)], [1, 0, ti * (1 - tj)], [0, 1, (1 - ti) * tj], [1, 1, ti * tj]]) {
+          const i = i0 + di, j = j0 + dj; if (i < 1 || j < 1 || i >= NX - 1 || j >= NZ - 1) continue;
+          const k = i + j * NX; f[k] = Math.min(Math.max(f[k], 0.55), f[k] + a * wgt); // wakes: thin foam, never whitewater-thick
+        }
+      }
+    },
+  };
+}
+
+if (typeof self !== 'undefined' && typeof window === 'undefined' && typeof self.postMessage === 'function') {
+  let core = null;
+  self.onmessage = (e) => {
+    const m = e.data;
+    if (m.type === 'init') {
+      core = createSimCore(m.opts);
+      if (m.opts.warp) core.step(Math.round(m.opts.warp * 40), 1 / 40); // pre-roll (e.g. ?warp=40)
+      self.postMessage({ type: 'ready', depth: core.depth, comps: serializeComps(core.swell), reef: { peak: REEF.peak, channel: REEF.channel, source: REEF.source }, base: { ...BASE } });
+    } else if (m.type === 'step') {
+      if (m.foam && m.foam.length) core.addFoam(m.foam);
+      const ms = core.step(m.n, m.dt);
+      const t1 = performance.now();
+      core.write(m.buf);
+      const msSurf = performance.now() - t1;
+      self.postMessage({ type: 'fields', buf: m.buf, t: core.sim.t, ms, msSurf, maxEta: core.sim.stats.maxEta, buoy: core.buoy() }, [m.buf]);
+    } else if (m.type === 'swell') {
+      core.setSwell(m.params);
+      self.postMessage({ type: 'swellChanged', comps: serializeComps(core.swell) });
+    } else if (m.type === 'swe') {
+      Object.assign(core.sim.opts, m.params);
+    } else if (m.type === 'surf') {
+      Object.assign(core.surf.params, m.params);
+    }
+  };
+}
+
+export function serializeComps(swell) {
+  return { base: { ...BASE }, dTop: swell.dTop, zTop: swell.zTop, comps: swell.comps.map((c) => ({ w: c.w, kx: c.kx, a: c.a, phase0: c.phase0, phiZ: c.phiZ, kzRow: c.kzRow, kzTop: c.kzTop })) };
+}
