@@ -83,6 +83,13 @@ export class Expert {
     return { dx, dz, ax, az, slope, H, frac, behind, ahead, e0 };
   }
 
+  // height of the face through a point, sampled across it along the fall line ff gives
+  _faceH(x, z, ff) {
+    let hi = -1e9, lo = 1e9;
+    for (let q = -24; q <= 24; q += 4) { const e = this.eta(x + ff.dx * q, z + ff.dz * q); if (e > hi) hi = e; if (e < lo) lo = e; }
+    return hi - lo;
+  }
+
   heading() { const f = this.b.forward(); return Math.atan2(f.x, f.z); }
 
   steerTo(h, gain = 2.2) {
@@ -112,7 +119,7 @@ export class Expert {
   update(dt) {
     this.t += dt; this.phaseT += dt; this._dt = dt;
     const b = this.b, inp = b.input, o = this.o;
-    inp.popup = false; inp.duck = false; inp.tow = false; inp.towSpeed = undefined; inp.paddle = 0; inp.back = 0; inp.steer = 0;
+    inp.popup = false; inp.duck = false; inp.tow = false; inp.towSpeed = undefined; inp.paddle = 0; inp.back = 0; inp.steer = 0; inp.pump = 0;
     this._scout();
     this._watchBreaks();
 
@@ -519,23 +526,48 @@ export class Expert {
       A = 56 * DEG; rate = 28;
       if (this.phaseT > 0.6 && ((r.A ?? 0) > 50 * DEG || this.phaseT > 2.2)) this.setPhase('trim');
     } else if (this.phase === 'trim') {
-      // hold a line in the face just ahead of the breaking part; small, slow corrections only
-      let target = 0.46, Amax = 74;
-      if (behind < 14) target = 0.34;                  // section chasing: run lower and faster
-      // out ahead of the power (nothing breaking near, or running too fast): stall — climb, ride a
-      // flatter line along the face and lean back, so the curl catches up instead of running out
-      // onto the shoulder and losing the wave
-      const ahead_ = behind > 30 || spd > 21;
-      if (ahead_) { target = 0.58; Amax = 86; }
-      A = clamp(56 - 90 * (ff.frac - target) + (ahead_ ? 14 : 0), 32, Amax) * DEG;
-      if (behind < 14) inp.paddle = 1; else if (ahead_ && spd > 14) inp.back = 1; else if (ff.frac > 0.62 && spd > 13) inp.back = 1;
-      if (ahead_ && !r.stallSaid && spd > 16 && this.phaseT > 2) { r.stallSaid = true; this.say('Way out ahead of it — he stalls to let the curl catch up', 'ride'); }
+      // Carve, don't cruise. Big-wave riders stay in the steep lower half of the face with the
+      // wave standing up behind them: a long drawn line up the face for speed, then back down
+      // it before they stall, again and again. When they're out ahead of the curl they let it
+      // catch up by angling down the face (less run along the wave), not by climbing up onto
+      // the shoulder, where the face goes soft and the wave lets go of them. If it slows down
+      // they pump. Turns are drawn out (40 mph), so he reads his line a moment ahead.
+      const dt = this._dt || 1 / 60;
+      const chasing = behind < 14, ahead_ = behind > 30;
+      let lo = 0.24, hi = 0.5, Aup = 76, Adown = 42;
+      if (chasing) { lo = 0.2; hi = 0.42; Aup = 70; Adown = 48; }     // section on his heels: low and fast
+      else if (ahead_) { lo = 0.22; hi = 0.46; Aup = 70; Adown = 34; } // way out front: hold back down the face
+      // a wave still standing up behind him: the shoulder will steepen when it gets here — wait for it
+      const building = ff.H < 3 && this._faceH(x - dir * ff.ax * 30, z - dir * ff.az * 30, ff) > ff.H + 2;
+      if (building) { hi = 0.38; Aup = 62; Adown = 30; }
+      r.fv = (r.fv ?? 0) + (((ff.frac - (r.fPrev ?? ff.frac)) / dt) - (r.fv ?? 0)) * Math.min(1, dt * 3); r.fPrev = ff.frac;
+      const fp = ff.frac + clamp(r.fv, -0.5, 0.5) * 1.0;
+      const vNeed = Math.max(12, this._crestSpeed(x, z)), slow = spd < vNeed, soft = ff.slope < 0.13 || ff.H < 2;
+      r.carveT = (r.carveT ?? 0) + dt;
+      if (!r.carve) r.carve = ff.frac > hi ? 'down' : 'up';
+      if (r.carve === 'up' && r.carveT > 0.6 && (fp > hi || (slow && ff.frac > lo + 0.06))) {
+        r.carve = 'down'; r.carveT = 0; r.carves = (r.carves || 0) + 1;
+        if (r.carves === 1) this.say(ahead_ ? 'Out ahead of it — he angles back down the face and lets the curl catch up' : 'Carves off the top and back down the face', 'ride');
+        else if (r.carves === 3) this.say('Draws it out — up the face, back down, staying in the pocket', 'ride');
+      } else if (r.carve === 'down' && r.carveT > 0.8 && fp < lo && !slow) { r.carve = 'up'; r.carveT = 0; }
+      // still drifting up the face on the way down (the wave's outrunning him): straighten out more
+      if (r.carve === 'down') Adown = clamp(Adown - 70 * Math.max(0, ff.frac - lo - 0.12) - 40 * Math.max(0, r.fv), 14, Adown);
+      A = (r.carve === 'up' ? Aup : Adown) * DEG; rate = r.carve === 'down' ? 32 : 24;
+      if (r.carve === 'down' || chasing) inp.paddle = 1;
+      // working the board when the face goes soft or he's lost speed
+      if ((slow || soft) && ff.frac < 0.6) {
+        inp.pump = 1; r.pumpT = (r.pumpT ?? 0) + dt;
+        if (r.pumpT > 1.2 && !r.pumpSaid) { r.pumpSaid = true; this.say(building ? 'Soft section — he pumps to stay on it until the wave behind stands up' : 'Pumps through the soft section to keep his speed', 'ride'); }
+      } else r.pumpT = 0;
       // near the lip: ease back down before the wave lets go of him
-      if (ff.frac > 0.7) { A = 36 * DEG; inp.paddle = 1; inp.back = 0; }
+      if (ff.frac > 0.68) { A = 18 * DEG; inp.paddle = 1; r.carve = 'down'; }
       // the wave has to really be gone (or he's into the channel) before he pulls out
-      this.fadeT = ff.H < 1.3 && behind > 40 ? (this.fadeT || 0) + (this._dt || 1 / 60) : 0;
+      // (a fat, dying face: slope gone, nothing building behind — that's when he kicks out, not
+      // just because the wave got smaller where he is)
+      const dying = ff.slope < 0.07 && ff.H < 2.5 && spd < vNeed + 2;
+      this.fadeT = ((ff.H < 1.2 && ff.slope < 0.1) || dying) && behind > 40 && !building ? (this.fadeT || 0) + dt * (dying ? 1.7 : 1) : 0;
       const inChannel = dir > 0 && x > this.channel.x - 40, rocks = dir < 0 && x < this.mem.peak.x - 230;
-      if (((inChannel || rocks) && this.phaseT > 3) || this.fadeT > 1.5) { this.setPhase('exit'); this.say(inChannel ? 'Kicks out into the channel' : rocks ? 'Pulls out before the rocks inside' : 'Wave backs off — kicks out', 'ride'); }
+      if (((inChannel || rocks) && this.phaseT > 3) || this.fadeT > 2.5) { this.setPhase('exit'); this.say(inChannel ? 'Kicks out into the channel' : rocks ? 'Pulls out before the rocks inside' : 'Wave backs off — kicks out', 'ride'); }
       else if (ahead < 10 && behind < 10 && this.phaseT > 1.5) { A = 22 * DEG; inp.paddle = 1; if (!this._closeoutSaid) { this.say('Section closes out ahead — straightens out', 'warn'); this._closeoutSaid = true; } }
     } else if (this.phase === 'exit') {
       // turns up the back of it and settles into the water behind: a drawn-out turn, weight

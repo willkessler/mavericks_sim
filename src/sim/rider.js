@@ -110,7 +110,7 @@ export class RiderBody {
     // legs: hold his crouch, the distance from his feet to his COM, like a damped spring;
     // they push only (pull a little in straps), up to ~4 body weights
     const ell = Math.max(0.3, L.length()), u = L.clone().multiplyScalar(1 / ell);
-    const hT = clamp(R.crouch - 0.08 * Math.min(1, ctx.spd / 15) - 0.06 * Math.abs(ctx.lean) - (this.t < 0.4 && !this.landed ? 0.12 * (1 - this.t / 0.4) : 0), R.reach.hMin, R.reach.hMax);
+    const hT = clamp(R.crouch - 0.08 * Math.min(1, ctx.spd / 15) - 0.06 * Math.abs(ctx.lean) - (this.t < 0.4 && !this.landed ? 0.12 * (1 - this.t / 0.4) : 0) - 0.07 * (1 - (ctx.pump || 0)) * (ctx.pump ? 1 : 0), R.reach.hMin, R.reach.hMax);
     let f = m * (sF.dot(u) + R.Kh * (hT - ell) - R.Ch * Lv.dot(u)) - rope.dot(u);
     f = clamp(f, ctx.strapped ? -R.strapPull : 0, R.fmaxG * m * 9.81);
     this.fn = f; this.ell = ell;

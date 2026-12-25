@@ -147,6 +147,7 @@ async function main() {
     inp.steer = (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) - (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0);
     inp.duck = keys.has('ShiftLeft') || keys.has('ShiftRight');
     inp.tow = keys.has('KeyT');
+    inp.pump = keys.has('KeyE') ? 1 : 0;
   }
   // you have the board: the driver tows when you hold T, otherwise shadows you from outside
   function manualSki() {
@@ -158,7 +159,7 @@ async function main() {
   function setExpert(on) {
     expert.enabled = on; if (board.attach) board.attachTo(skiSim, null);
     if (on) { expert.setPhase(board.state === 'standing' ? 'trim' : 'wait'); caption('Expert back in control', 'info'); }
-    else { inp.paddle = inp.back = inp.steer = 0; inp.tow = inp.duck = false; caption('You have the board — W paddle · A/D steer · Space pop up · T tow · Shift duck dive', 'info'); }
+    else { inp.paddle = inp.back = inp.steer = inp.pump = 0; inp.tow = inp.duck = false; caption('You have the board — W paddle · A/D steer · Space pop up · E pump · T tow · Shift duck dive', 'info'); }
     $('who').textContent = (on ? 'Expert riding' : 'You are riding') + dayTag;
   }
   window.addEventListener('keydown', (e) => {

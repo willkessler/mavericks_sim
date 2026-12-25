@@ -58,7 +58,7 @@ export class Board {
         this.points.push({ local: new V3(x, rocker(x) - 0.03, zf * hw), area: (2 * hw * dxSeg) / 3, rail: zf !== 0, nose: x > 1.1 });
       }
     }
-    this.input = { paddle: 0, back: 0, steer: 0, popup: false, duck: false, tow: false };
+    this.input = { paddle: 0, back: 0, steer: 0, pump: 0, popup: false, duck: false, tow: false };
     this.lean = 0;
     // the loose board (after a fall): a few stations along each rail
     this.loosePts = [];
@@ -224,6 +224,13 @@ export class Board {
       // yaw pivot (twisting the board through the feet) + damping, limited by grip
       Tctl.y = clamp((wet ? 1 : 0.5) * (-260 * this.lean - 90 * wy), -lim.yaw, lim.yaw);
       T.addScaledVector(fwd, Tctl.x).addScaledVector(nb, Tctl.y).addScaledVector(rz, Tctl.z);
+      // pumping: rhythmic weighting and unweighting through the legs, rail to rail, works the
+      // board up and down the face and wrings a little speed out of a soft section. Modest:
+      // a few hundred watts of legs, so a few tens of newtons at speed, and only in bursts.
+      if (wet && inp.pump > 0 && body.mode === 'stand') {
+        this.pumpPh = (this.pumpPh || 0) + dt * 2 * Math.PI * 1.1;
+        F.addScaledVector(hv, inp.pump * Math.min(110, 1000 / Math.max(spd, 5)) * 1.6 * Math.max(0, Math.sin(this.pumpPh)));
+      } else this.pumpPh = 0;
       // rail carve: a banked board follows its rocker/outline curve -> turns toward the low rail
       if (wet) {
         const side = new V3().crossVectors(fwd, Ns).normalize();
@@ -338,7 +345,7 @@ export class Board {
     const upL = UP.clone().applyQuaternion(qi);
     // waiting in the lineup he sits up, legs in the water; otherwise he lies on it and paddles
     if (this.state === 'prone') body.mode = spd < 1.2 && !inp.paddle && !inp.duck && this.duckT <= 0 && this.stateT > 0.5 ? 'sit' : 'prone';
-    body.step(dt, { sF, sC, rope: ropeS, tow: inp.tow, qS: this._qS, qB: this.q, lean: this.lean, trim: this.trim, strapped: this.strapped, chat: this.chat, spd });
+    body.step(dt, { sF, sC, rope: ropeS, tow: inp.tow, qS: this._qS, qB: this.q, lean: this.lean, trim: this.trim, strapped: this.strapped, chat: this.chat, spd, pump: standing && inp.pump > 0 ? Math.sin(this.pumpPh || 0) : 0 });
     body.pose(dt, { lean: this.lean, gaze: vl, up: upL, tow: inp.tow, rope: this.ropeLocal, paddle: inp.paddle > 0 && wet, paddlePh: this.stateT * 7.5, duck: this.duckT > 0 });
     // body axis (CoP -> COM) in the world: where the rider's eyes ride, for the POV camera
     // he lets go of the handle rather than be pulled over: the rope is loading him and his
