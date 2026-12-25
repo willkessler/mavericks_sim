@@ -1,14 +1,21 @@
-// Surfboard + rider as one rigid body with point-sampled hydrodynamics.
+// Surfboard with point-sampled hydrodynamics, ridden by an articulated body.
 //
 // Board local frame: +x nose, +y deck normal, +z right rail.
 // Each sample point on the bottom gets: buoyancy, planing lift (∝ |Vt|·sinα, flat-plate
-// style), skin friction, rail side-force, plus fins at the tail. The rider is not yet
-// a physical body: they're a mass + an active balance controller (roll/pitch PD toward
-// a lean target relative to the local water surface) + a yaw "pivot" torque. That's the
-// seam where an articulated / RL-controlled body plugs in later.
+// style), skin friction, rail side-force, plus fins at the tail.
+//
+// The rider (rider.js) is a body standing on it: his COM moves over the deck as an
+// inverted pendulum in the apparent gravity, his legs hold a crouch and can only push,
+// and a jointed skeleton (skeleton.js) has to be able to put its COM there with the feet
+// planted. He holds the board's attitude through his feet, but only as hard as the weight
+// on them allows, and every torque he puts into the board pushes his own COM the other
+// way. Board and rider move together as one body through the water (they share momentum);
+// what moves between them is the rider's weight. After a fall they are two bodies on a
+// leash.
 import * as THREE from 'three';
 import { G, RHO, DOMAIN, clamp, smoothstep } from './config.js';
 import { SKI } from './ski.js';
+import { RiderBody, RIDER } from './rider.js';
 
 const V3 = THREE.Vector3;
 const UP = new V3(0, 1, 0);
@@ -20,7 +27,11 @@ export const BOARD = {
   liftCoef: 3.2, normDrag: 1.0, skinCf: 0.004, railCoef: 0.6,
   buoyDepth: 0.14,
   carve: 400,
+  leash: 2.13,     // m: a 7 ft big-wave leash, tail plug to back ankle
+  leashK: 350, leashK2: 500, leashC: 60, // N/m, N/m², N·s/m: urethane, stiffening as it stretches
+  inertiaLoose: [0.35, 8.5, 8.2],        // the board on its own (kg·m²), after a fall
 };
+export const LEASH_PLUG = [-1.5, 0.06, 0];
 
 function halfWidth(x) {
   const L = BOARD.length / 2;
@@ -49,6 +60,10 @@ export class Board {
     }
     this.input = { paddle: 0, back: 0, steer: 0, popup: false, duck: false, tow: false };
     this.lean = 0;
+    // the loose board (after a fall): a few stations along each rail
+    this.loosePts = [];
+    for (const x of [-1.4, -0.7, 0, 0.7, 1.35]) { const hw = halfWidth(x); for (const zf of [-0.55, 0.55]) this.loosePts.push({ local: new V3(x, rocker(x) + 0.01, zf * hw), area: hw * 0.7 }); }
+    this.body = new RiderBody((x) => rocker(x) + 0.055);
     this.info = {}; this._s = {}; this._tmp = {};
     this.respawn();
   }
@@ -62,8 +77,10 @@ export class Board {
     this.w.set(0, 0, 0);
     this.state = 'prone'; this.stateT = 0; this.airT = 0;
     this.wipe = null; this.duckT = 0; this.message = ''; this.carried = false; this.attach = null;
-    this.riderH = 0.18; this.trim = 0; this.lean = 0; this._wasAir = 0;
-    this.accF = new V3(0, G, 0); this.riderUp = new V3(0, 1, 0); this.balance = { roll: 0, pitch: 0 };
+    this.trim = 0; this.lean = 0; this._wasAir = 0; this.strapped = false;
+    this.accF = new V3(0, G, 0); this.accFast = new V3(0, G, 0); this.riderUp = new V3(0, 1, 0); this.balance = { roll: 0, pitch: 0 };
+    this.body.reset('prone'); this.comLocal = new V3(BOARD.massRider * this.body.weightX() / this.m, 0.1, 0);
+    this.Tapplied = new V3(); this.ropeLocal = new V3(); this.ropeDropped = false;
   }
 
   forward(out = new V3()) { return out.set(1, 0, 0).applyQuaternion(this.q); }
@@ -71,29 +88,36 @@ export class Board {
   right(out = new V3()) { return out.set(0, 0, 1).applyQuaternion(this.q); }
   speed() { return this.vel.length(); }
 
-  setState(s, msg = '') { this.state = s; this.stateT = 0; if (msg) this.message = msg; }
+  setState(s, msg = '') {
+    const prev = this.state;
+    this.state = s; this.stateT = 0; if (msg) this.message = msg;
+    const b = this.body;
+    if (s === 'popping') b.startPop(this.input.tow);
+    else if (s === 'standing' && prev !== 'popping') b.reset('stand');
+    else if (s === 'prone' && b.mode !== 'prone' && b.mode !== 'sit') { b.reset('prone'); this.strapped = false; }
+  }
 
   // dt: physics step; simDt: wave solver step (for dη/dt)
   step(dt, simDt) {
     this.stateT += dt;
-    if (this.attach) return this.followSki();
+    this._simDt = simDt;
+    if (this.attach) return this.followSki(dt);
     if (this.state === 'wiped') return this._stepWiped(dt);
     const inp = this.input, sim = this.sim, s = this._s;
     const standing = this.state === 'standing' || this.state === 'popping';
     // smooth lean input
     this.lean += (inp.steer - this.lean) * Math.min(1, dt * 7);
     this.trim += ((inp.paddle - inp.back) - this.trim) * Math.min(1, dt * 5);
-    // rider height (pop-up animation)
-    const targetH = standing ? (this.state === 'popping' ? 0.18 + 0.72 * smoothstep(0, 0.45, this.stateT) : 0.9) : 0.18;
-    this.riderH = targetH;
-    if (this.state === 'popping' && this.stateT > 0.45) this.setState('standing');
+    const body = this.body;
+    // the pop-up ends when his feet are planted and he's caught his weight
+    if (this.state === 'popping' && body.mode === 'stand') { this.state = 'standing'; this.stateT = 0; }
 
-    // mass properties; COM offset (local) from rider position
+    // mass properties: the rider's weight bears where his feet put it (stance and the weight
+    // shift he's chosen; his chest lying down; the pop-up moving it from one to the other);
+    // kept low for the rigid-body part: above the deck his weight acts through his legs,
+    // which the body model carries, along with the torque of moving that load around.
     const mR = BOARD.massRider, m = this.m;
-    // The rider balances actively, so their weight acts through the feet: COM stays low
-    // for the rigid-body dynamics, and balance is judged separately (see below).
-    const riderX = standing ? -0.32 + 0.22 * this.trim : 0.1;
-    const com = new V3(riderX * mR / m, 0.1, 0);
+    const com = new V3(body.weightX() * mR / m, 0.1, 0);
     this.comLocal = com;
     const I = standing ? new V3(20, 60, 65) : new V3(8, 55, 55);
 
@@ -168,19 +192,38 @@ export class Board {
     const Ns = wet && nAvg.y > 0 ? nAvg.normalize() : UP.clone();
     const spd = this.vel.length();
     const hv = new V3(fwd.x, 0, fwd.z); const hl = hv.length(); if (hl > 1e-3) hv.multiplyScalar(1 / hl);
+    // the surface frame the rider's body balances in: heading over the water, surface normal
+    {
+      const xs = fwd.clone().addScaledVector(Ns, -fwd.dot(Ns)); if (xs.lengthSq() < 1e-6) xs.set(1, 0, 0); xs.normalize();
+      const zs = new V3().crossVectors(xs, Ns).normalize(), ys = new V3().crossVectors(zs, xs);
+      this._qS = (this._qS || new THREE.Quaternion()).setFromRotationMatrix(new THREE.Matrix4().makeBasis(xs, ys, zs));
+    }
 
     // ---- rider control ----
+    const Tctl = new V3(); // torque from the feet (local: x roll, y yaw, z pitch)
     if (standing) {
-      const k = this.airT > 0 ? 0.3 : 1;
-      // desired deck normal: surface normal, rolled by lean about the nose axis, pitched by trim
-      const nd = Ns.clone().applyAxisAngle(fwd, this.lean * 0.75).applyAxisAngle(rz, 0.07 - this.trim * 0.07);
+      const lim = body.limits();
+      // what he's trying to do with the board: the surface normal, rolled onto a rail by the
+      // lean and pitched by the trim...
+      let nd = Ns.clone().applyAxisAngle(fwd, this.lean * 0.75).applyAxisAngle(rz, 0.07 - this.trim * 0.07);
+      // ...but the board can only tilt so far from the line of his body: ankles and knees
+      // set an edge about 11° past the line from his feet to his COM, and pitch it about 17°.
+      // To put it on a rail he leans first; the board follows his body into the turn.
+      {
+        const sd = body.mode === 'stand' ? body.L.clone().normalize().applyQuaternion(this._qS || this.q) : nb.clone();
+        const ax = new V3().crossVectors(sd, nd);
+        const rl = Math.asin(clamp(ax.dot(fwd), -0.2, 0.2)), pt = Math.asin(clamp(ax.dot(rz), -0.3, 0.3));
+        nd = sd.applyAxisAngle(fwd, rl).applyAxisAngle(rz, pt);
+      }
       const err = new V3().crossVectors(nb, nd);
       const ex = err.dot(fwd), ez = err.dot(rz);
       const wx = this.w.dot(fwd), wz = this.w.dot(rz), wy = this.w.dot(nb);
-      T.addScaledVector(fwd, k * clamp(2600 * ex - 320 * wx, -1500, 1500));
-      T.addScaledVector(rz, k * clamp(4000 * ez - 350 * wz, -2500, 2500));
-      // yaw pivot (rider twisting through the feet) + damping
-      T.addScaledVector(nb, (wet ? 1 : 0.5) * (-260 * this.lean - 90 * wy));
+      // through his feet: only as hard as the weight on them, and his balance, allow
+      const Tf = body.feetTorque({ x: clamp(2600 * ex - 320 * wx, -1500, 1500), z: clamp(4000 * ez - 350 * wz, -2500, 2500) });
+      Tctl.x = Tf.x; Tctl.z = Tf.z;
+      // yaw pivot (twisting the board through the feet) + damping, limited by grip
+      Tctl.y = clamp((wet ? 1 : 0.5) * (-260 * this.lean - 90 * wy), -lim.yaw, lim.yaw);
+      T.addScaledVector(fwd, Tctl.x).addScaledVector(nb, Tctl.y).addScaledVector(rz, Tctl.z);
       // rail carve: a banked board follows its rocker/outline curve -> turns toward the low rail
       if (wet) {
         const side = new V3().crossVectors(fwd, Ns).normalize();
@@ -216,16 +259,20 @@ export class Board {
     // tow-in: the ski pulls him by the rope from its stern (the load goes through his hands)
     const towF = new V3();
     this.ropeTaut = false;
-    if (inp.tow) {
-      if (this.state === 'prone') this.setState('standing', 'Towing');
+    if (this.ropeDropped && this.state !== 'standing') this.ropeDropped = false;
+    if (inp.tow && !this.ropeDropped) {
+      if (this.state === 'prone') { this.strapped = true; this.setState('popping', 'Towing'); } // water start on the rope
       const ski = this.ski;
       if (ski) {
         const hp = ski.point(SKI.hitchBack), dx = hp.x - this.pos.x, dz = hp.z - this.pos.z, d = Math.hypot(dx, dz) || 1;
         const ux = dx / d, uz = dz / d, stretch = d - SKI.rope;
         if (stretch > 0) {
           const vrel = (ski.vx - this.vel.x) * ux + (ski.vz - this.vel.z) * uz;
-          const mag = clamp(900 * stretch + 350 * vrel, 0, 2200);
+          const mag = clamp(900 * stretch + 350 * vrel, 0, 900); // what a man can hold on a handle
           F.x += ux * mag; F.z += uz * mag; towF.set(ux * mag, 0, uz * mag);
+          // the pull comes through his hands and front foot, ahead of the fins: a sideways pull
+          // swings the board toward the rope, like a weathervane
+          T.add(new V3().crossVectors(fwd.clone().multiplyScalar(0.6), towF));
         }
         this.ropeTaut = stretch > -0.6;
       } else {
@@ -237,9 +284,12 @@ export class Board {
 
     // ---- integrate ----
     this.vel.addScaledVector(F, dt / m);
-    // apparent gravity felt by the rider (for balance + body lean)
-    const a = F.clone().sub(towF).multiplyScalar(1 / m); a.y += G; // non-gravitational specific force
-    this.accF.lerp(a, Math.min(1, dt / 0.12));
+    // specific force the board feels (gravity's reaction: what the rider stands against)
+    const a = F.clone().sub(towF).multiplyScalar(1 / m); a.y += G;
+    this.accF.lerp(a, Math.min(1, dt / 0.12));   // as he perceives it
+    this.accFast.lerp(a, Math.min(1, dt / 0.08)); // as it reaches his COM through knees and ankles
+    this.ropeLocal.copy(towF).applyQuaternion(this._qi || (this._qi = new THREE.Quaternion()).copy(this.q).invert());
+    this.Tapplied.copy(Tctl);
     // world inverse inertia: R diag(1/I) R^T
     const tl = T.clone().applyQuaternion(this.q.clone().invert());
     tl.set(tl.x / I.x, tl.y / I.y, tl.z / I.z).applyQuaternion(this.q);
@@ -267,14 +317,6 @@ export class Board {
       inp.popup = false;
     }
     const roll = Math.acos(clamp(this.up().dot(Ns), -1, 1));
-    // Rider balance: a skilled rider keeps their body along the apparent gravity
-    // (support force) direction. Falls happen when that direction leaves what the
-    // ankles/knees can reach relative to the deck.
-    const nbn = this.up(), fw2 = this.forward(), rz2 = this.right();
-    const sf = this.accF.length() > 2 && this.airT === 0 ? this.accF.clone().normalize() : nbn.clone();
-    this.riderUp.lerp(sf, Math.min(1, dt / 0.1)).normalize();
-    const rollBal = Math.atan2(this.riderUp.dot(rz2), this.riderUp.dot(nbn));
-    const pitchBal = Math.atan2(this.riderUp.dot(fw2), this.riderUp.dot(nbn));
     // chatter: sub-grid boils and ledges over the shallow rock jolt the board at speed — the
     // faster and steeper the drop, the harder each bump hits (a slowly wandering disturbance)
     sim.sample(this.pos.x, this.pos.z, s);
@@ -284,15 +326,34 @@ export class Board {
     const kk = Math.min(1, dt * 9);
     this.chat.r += (sig * (Math.random() * 2 - 1) * 2.2 - this.chat.r) * kk;
     this.chat.p += (sig * (Math.random() * 2 - 1) * 2.2 - this.chat.p) * kk;
-    const rollB = rollBal + this.chat.r, pitchB = pitchBal + this.chat.p;
-    this.balance = { roll: rollB, pitch: pitchB, chatter: Math.hypot(this.chat.r, this.chat.p) };
-    // the drop: on a near-vertical face the feet unweight — hold that too long and the board leaves him
-    const faceSl = Math.hypot(s.gx, s.gz), load = this.accF.dot(nbn) / G;
-    this.freeT = standing && faceSl > 0.55 && spd > 6 && (load < 0.3 || this.airT > 0.05) && !inp.tow ? (this.freeT || 0) + dt : 0;
-    if (standing && this.freeT > 0.35) { this.freeT = 0; return this._wipeout('Free-fell down the face — feet came off the board'); }
+
+    // ---- the rider's body: balance dynamics, then (60 Hz) the whole-body pose ----
+    const qi = this._qi;
+    const qSi = this._qS.clone().invert();
+    const sF = this.accFast.clone().applyQuaternion(qSi), sC = this.accF.clone().applyQuaternion(qSi);
+    // his arms and shoulders take up the rope's jerk: the pull reaches his body over ~0.3 s
+    this.ropeArms = (this.ropeArms || new V3()).lerp(towF, inp.tow ? Math.min(1, dt / 0.3) : 1);
+    const ropeS = this.ropeArms.clone().applyQuaternion(qSi);
+    const vl = this.vel.clone().applyQuaternion(qi); vl.y = 0; if (vl.lengthSq() < 1) vl.set(1, 0, 0); vl.normalize(); vl.y = -0.15; vl.normalize();
+    const upL = UP.clone().applyQuaternion(qi);
+    // waiting in the lineup he sits up, legs in the water; otherwise he lies on it and paddles
+    if (this.state === 'prone') body.mode = spd < 1.2 && !inp.paddle && !inp.duck && this.duckT <= 0 && this.stateT > 0.5 ? 'sit' : 'prone';
+    body.step(dt, { sF, sC, rope: ropeS, tow: inp.tow, qS: this._qS, qB: this.q, lean: this.lean, trim: this.trim, strapped: this.strapped, chat: this.chat, spd });
+    body.pose(dt, { lean: this.lean, gaze: vl, up: upL, tow: inp.tow, rope: this.ropeLocal, paddle: inp.paddle > 0 && wet, paddlePh: this.stateT * 7.5, duck: this.duckT > 0 });
+    // body axis (CoP -> COM) in the world: where the rider's eyes ride, for the POV camera
+    // he lets go of the handle rather than be pulled over: the rope is loading him and his
+    // reflexes have been maxed out for a moment
+    if (inp.tow && !this.ropeDropped && body.mode === 'stand') {
+      const sat = Math.max(Math.abs(body.aHip.x), Math.abs(body.aHip.z)) > 0.95 * RIDER.aMax * body.quality;
+      this.gripT = sat && this.ropeArms.length() > 300 ? (this.gripT || 0) + dt : 0;
+      if (this.gripT > 0.3) { this.ropeDropped = true; this.gripT = 0; this.message = 'Lets go of the rope — it was pulling him over'; }
+    }
+    if (body.mode === 'stand') this.riderUp.copy(body.L).normalize().applyQuaternion(this._qS);
+    else this.riderUp.copy(this.up());
+    // how far he's leaning over his feet, toward a rail / the nose (±1.15 ≈ at the limit)
+    this.balance = { roll: 1.15 * clamp(body.c.z / RIDER.reach.z, -1.3, 1.3), pitch: 1.15 * clamp((body.c.x - body.mid) / RIDER.reach.xf, -1.3, 1.3), chatter: Math.hypot(this.chat.r, this.chat.p) };
     if (standing) {
-      this.balT = (Math.abs(rollB) > 1.15 || Math.abs(pitchB) > 0.95) && this.stateT > 0.3 ? (this.balT || 0) + dt : 0;
-      if (this.balT > 0.2) return this._wipeout(this.balance.chatter > 0.3 ? 'Hit a boil at speed — bucked off' : Math.abs(pitchB) > 0.95 ? (pitchB > 0 ? 'Thrown off the back' : 'Pitched over the nose') : 'Lost balance');
+      if (body.fault) return this._wipeout(this.balance.chatter > 0.3 && /balance|nose|back/.test(body.fault) ? 'Hit a boil at speed — bucked off' : body.fault);
       if (this.airT === 0 && this._wasAir > 0.3 && roll > 1.25) return this._wipeout('Bad landing');
       if (this.up().y < 0.05) return this._wipeout('Flipped');
       if (wet && roll > 1.45) return this._wipeout('Caught a rail');
@@ -318,67 +379,135 @@ export class Board {
   }
 
   _wipeout(reason) {
-    const s = this.sim.sample(this.pos.x, this.pos.z);
     // estimate local face height for hold-down
     let hi = -1e9, lo = 1e9; const t = {};
     for (let a = -30; a <= 30; a += 6) { this.sim.sample(this.pos.x, this.pos.z + a, t); hi = Math.max(hi, t.eta); lo = Math.min(lo, t.eta); }
     const face = Math.max(1, hi - lo);
+    // from here on rider and board are two bodies: the rider leaves from where his COM was,
+    // with its velocity; the board goes on from its own centre, tied to his ankle
+    const origin = this.pos.clone().sub(this.comLocal.clone().applyQuaternion(this.q));
+    const rc = this.body.c.clone().applyQuaternion(this.q);
+    const rider = origin.clone().add(rc);
+    const riderV = this.vel.clone().add(new V3().crossVectors(this.w, rc.clone().sub(this.comLocal.clone().applyQuaternion(this.q)))).add(this.body.cv.clone().applyQuaternion(this.q));
+    this.pos.copy(origin); this.comLocal = new V3();
+    this.w.multiplyScalar(0.5);
     this.wipe = {
-      reason, face, hold: clamp(1.5 + face * 0.28, 2, 9), rider: this.pos.clone(), riderV: this.vel.clone(),
-      spin: new V3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).multiplyScalar(8),
-      surfaced: false, count: 1, surfacedAt: 0,
+      reason, face, hold: clamp(1.5 + face * 0.28, 2, 9), rider, riderV,
+      rq: this.q.clone(), spin: new V3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).multiplyScalar(8),
+      surfaced: false, count: 1, surfacedAt: 0, reel: 1, reeling: false, reelT: 0, tension: 0,
     };
+    this.body.reset('wipe'); this.strapped = false;
     this.setState('wiped', `${reason}! (~${Math.round(face * 3.28)} ft face)`);
-    void s;
+  }
+
+  // where the leash meets the rider (his back ankle) and the board (the plug at the tail)
+  leashEnds() {
+    const W = this.wipe, a = new V3(...this.body.sk.pt('ankleR'));
+    const ankle = W ? a.applyQuaternion(W.rq).add(W.rider) : a.applyQuaternion(this.q).add(this.pos).sub(this.comLocal.clone().applyQuaternion(this.q));
+    const plug = new V3(...LEASH_PLUG).applyQuaternion(this.q).add(this.pos).sub(this.comLocal.clone().applyQuaternion(this.q));
+    return { ankle, plug };
   }
 
   _stepWiped(dt) {
-    const W = this.wipe, s = this._s;
+    const W = this.wipe, s = this._s, simDt = this._simDt || 1 / 40;
     this.sim.sample(W.rider.x, W.rider.z, s);
     const under = this.stateT < W.hold;
-    // rider tumbles with the turbulent water, pushed down then floating up
+    // rider tumbles with the turbulent water, pushed down then floating up (the vest)
     const turb = under ? 1.4 : 0.6;
     W.riderV.x += (s.su * turb - W.riderV.x) * Math.min(1, dt * 2.5);
     W.riderV.z += (s.sv * turb - W.riderV.z) * Math.min(1, dt * 2.5);
     const targetY = under ? s.eta - Math.min(2 + W.face * 0.25, 6) * Math.sin(Math.min(1, this.stateT / W.hold) * Math.PI) - 0.3 : s.eta - 0.3;
-    W.riderV.y += (targetY - W.rider.y) * dt * 6 - W.riderV.y * dt * 3;
-    W.rider.addScaledVector(W.riderV, dt);
-    // board: dragged by the water, tethered by the leash
-    this.vel.x += (s.su * 1.2 - this.vel.x) * Math.min(1, dt * 3);
-    this.vel.z += (s.sv * 1.2 - this.vel.z) * Math.min(1, dt * 3);
-    this.sim.sample(this.pos.x, this.pos.z, s);
-    this.vel.y += (s.eta - this.pos.y) * dt * 20 - this.vel.y * dt * 4;
-    this.pos.addScaledVector(this.vel, dt);
-    const leash = this.pos.clone().sub(W.rider); const L = leash.length();
-    if (L > 3.5) this.pos.copy(W.rider).addScaledVector(leash, 3.5 / L);
-    if (under) {
-      const sp = W.spin.clone().multiplyScalar(dt);
-      this.q.premultiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(sp.x, sp.y, sp.z))).normalize();
-    } else {
-      // once he's up, the board flops flat on the surface (keeps its heading)
-      const f = this.forward(); const h = Math.atan2(f.x, f.z);
-      const flat = new THREE.Quaternion().setFromAxisAngle(UP, h - Math.PI / 2);
-      this.q.slerp(flat, Math.min(1, dt * 3));
+    // held down he's pushed around slowly; up, his vest keeps him at the surface as it moves
+    const kY = under ? 6 : 30, cY = under ? 3 : 10;
+    W.riderV.y += ((targetY - W.rider.y) * kY - W.riderV.y * cY) * dt;
+    if (under) W.rq.premultiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(W.spin.x * dt, W.spin.y * dt, W.spin.z * dt))).normalize();
+    else { // floating upright in his vest, facing where he's drifting
+      const h = Math.atan2(W.riderV.x, W.riderV.z) || 0;
+      W.rq.slerp(new THREE.Quaternion().setFromAxisAngle(UP, h), Math.min(1, dt * 2));
     }
+    this.body.t += dt; this.body.pose(dt, {});
+
+    // the leash: slack until it's run out, then an elastic pull on his ankle and the tail
+    const { ankle, plug } = this.leashEnds();
+    const d = ankle.clone().sub(plug), L = d.length(), L0 = BOARD.leash * W.reel;
+    const rTail = plug.clone().sub(this.pos), vTail = new V3().crossVectors(this.w, rTail).add(this.vel);
+    let Fm = 0;
+    if (L > L0 && L > 1e-3) {
+      d.multiplyScalar(1 / L);
+      const x = L - L0, rate = d.dot(W.riderV.clone().sub(vTail));
+      Fm = clamp(BOARD.leashK * x + BOARD.leashK2 * x * x + BOARD.leashC * Math.max(0, rate), 0, 3000);
+    }
+    W.tension = Fm;
+    const Fl = d.clone().multiplyScalar(Fm); // on the board, toward his ankle
+    W.riderV.addScaledVector(Fl, -dt / 110); // 80 kg + the water he drags along
+    // reeling the board in by the leash once he's up, and swimming to it
+    if (W.reeling) {
+      W.reelT += dt; W.reel = Math.max(0.25, W.reel - dt * 0.6);
+      const to = this.pos.clone().sub(W.rider); to.y = 0; const dist = to.length();
+      if (dist > 0.3) W.riderV.addScaledVector(to.normalize(), dt * 1.5);
+      if (dist < 1.2 || W.reelT > 6) return this._climbOn();
+    }
+    W.rider.addScaledVector(W.riderV, dt);
+
+    // the board on its own: floats, drags, gets thrown by the whitewater and yanked by the leash
+    const mB = BOARD.massBoard, F = new V3(0, -mB * G, 0).add(Fl), T = new V3().crossVectors(rTail, Fl);
+    const nb = this.up(), r = new V3(), P = new V3(), Vp = new V3(), Vw = new V3(), Vr = new V3(), f = new V3(), tmp = new V3();
+    const np = this.loosePts.length;
+    let foamAt = 0;
+    for (const p of this.loosePts) {
+      r.copy(p.local).applyQuaternion(this.q); P.copy(this.pos).add(r); Vp.copy(this.w).cross(r).add(this.vel);
+      this.sim.sample(P.x, P.z, s);
+      const dep = s.eta - P.y; if (dep < -0.05) continue;
+      foamAt = Math.max(foamAt, s.foam * s.brk);
+      const wet = smoothstep(-0.03, 0.05, dep);
+      Vw.set(s.su, clamp((s.eta - s.deta) / simDt, -3, 4), s.sv); Vr.copy(Vp).sub(Vw);
+      const vn = Vr.dot(nb); tmp.copy(Vr).addScaledVector(nb, -vn);
+      f.set(0, RHO * G * p.area * clamp(dep + 0.04, 0, 0.09), 0);
+      const drag = new V3().addScaledVector(nb, -0.5 * RHO * p.area * 1.1 * Math.abs(vn) * vn * wet).addScaledVector(tmp, -0.5 * RHO * p.area * 0.03 * tmp.length() * wet);
+      const dmax = (mB / np) * Vr.length() / dt * 0.4; if (drag.length() > dmax) drag.setLength(dmax);
+      f.add(drag);
+      const ww = s.brk * smoothstep(0.35, 0.9, s.foam);
+      if (ww > 0.02 && dep < 1.0) { tmp.set(Vw.x * 1.3 - Vp.x, 0, Vw.z * 1.3 - Vp.z); f.addScaledVector(tmp, 0.5 * RHO * p.area * 0.6 * ww * tmp.length()); }
+      const fl = f.length(); if (fl > 1500) f.multiplyScalar(1500 / fl);
+      F.add(f); T.add(tmp.copy(r).cross(f));
+    }
+    if (foamAt > 0.1) T.add(new V3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).multiplyScalar(120 * foamAt)); // churn
+    this.vel.addScaledVector(F, dt / mB);
+    const Ib = BOARD.inertiaLoose, qi = this.q.clone().invert();
+    const tl = T.applyQuaternion(qi); tl.set(tl.x / Ib[0], tl.y / Ib[1], tl.z / Ib[2]).applyQuaternion(this.q);
+    this.w.addScaledVector(tl, dt); if (this.w.length() > 20) this.w.setLength(20);
+    this.pos.addScaledVector(this.vel, dt);
+    const wq = new THREE.Quaternion(this.w.x * dt * 0.5, this.w.y * dt * 0.5, this.w.z * dt * 0.5, 0).multiply(this.q);
+    this.q.set(this.q.x + wq.x, this.q.y + wq.y, this.q.z + wq.z, this.q.w + wq.w).normalize();
+
+    this.sim.sample(W.rider.x, W.rider.z, s);
     if (!under && !W.surfaced) { W.surfaced = true; W.surfacedAt = this.stateT; this.message = W.count > 1 ? `Surfaces after ${W.count} waves — ${this.stateT.toFixed(0)} s under` : 'Surfaces'; }
     // the next wave of the set arrives before he can get out of the impact zone
     if (W.surfaced && this.stateT - W.surfacedAt > 0.4 && this.stateT - (W.hitAt || 0) > 10 && s.brk > 0.5 && s.foam > 0.5) {
       W.hitAt = this.stateT; // the next real wave of the set, not the same churning whitewater
-      W.surfaced = false; W.count = (W.count || 1) + 1;
+      W.surfaced = false; W.count = (W.count || 1) + 1; W.reeling = false; W.reel = 1;
       W.hold = this.stateT + 2.5 + W.face * 0.12;
       W.spin.multiplyScalar(1.3);
       this.message = W.count === 2 ? 'Caught inside — second wave lands on him' : `Wave ${W.count} — still held down`;
       if (W.count === 2) this.message += ' (pulls his inflation vest)';
     }
     const inp = this.input;
-    if (W.surfaced && (this.stateT > W.hold + 2.5 || inp.paddle || inp.steer || inp.popup)) {
-      // recover board: climb on, pointed back out to sea
-      this.sim.sample(W.rider.x, W.rider.z, s);
-      this.pos.set(W.rider.x, s.eta + 0.05, W.rider.z); this.vel.set(s.u, 0, s.v);
-      this.q.setFromAxisAngle(UP, -Math.PI / 2 + 0); // nose toward +z (out to sea)
-      this.w.set(0, 0, 0); this.wipe = null; this.duckT = 0; inp.popup = false;
-      this.setState('prone', 'Back on the board — paddle out (the channel is to the right)');
-    }
+    if (W.surfaced && !W.reeling && (this.stateT > W.hold + 2.5 || inp.paddle || inp.steer || inp.popup)) { W.reeling = true; W.reelT = 0; inp.popup = false; }
+    Object.assign(this.info, { speed: this.vel.length(), wet: true, airT: 0 });
+  }
+
+  // he's pulled the board to him: climbs on and turns it back out to sea
+  _climbOn() {
+    const W = this.wipe, s = this._s;
+    this.sim.sample(this.pos.x, this.pos.z, s);
+    this.q.setFromAxisAngle(UP, -Math.PI / 2); // nose toward +z (out to sea)
+    this.w.set(0, 0, 0); this.vel.set(s.u, 0, s.v);
+    this.wipe = null; this.duckT = 0;
+    this.body.reset('prone');
+    this.comLocal = new V3(BOARD.massRider * this.body.weightX() / this.m, 0.1, 0);
+    this.pos.set(this.pos.x, s.eta + 0.05, this.pos.z).add(this.comLocal.clone().applyQuaternion(this.q));
+    void W;
+    this.setState('prone', 'Back on the board — paddle out (the channel is to the right)');
     Object.assign(this.info, { speed: this.vel.length(), wet: true, airT: 0 });
   }
 
@@ -388,12 +517,15 @@ export class Board {
   // the driver, board left on the sled. Kinematic: the ski carries everything.
   attachTo(ski, mode) {
     this.ski = ski; this.attach = mode || null; this.carried = !!mode;
-    if (mode) { this.state = 'prone'; this.stateT = 0; this.wipe = null; this.input.tow = false; this.followSki(); }
+    if (mode) { this.state = 'prone'; this.stateT = 0; this.wipe = null; this.input.tow = false; this.strapped = false; this.body.reset(mode === 'seat' ? 'seat' : 'sled'); this.followSki(); }
+    else if (this.body.mode === 'seat' || this.body.mode === 'sled') this.body.reset('prone');
   }
-  followSki() {
+  followSki(dt = 0) {
     const k = this.ski, p = k.point(SKI.sledBack);
+    this.comLocal = new V3(BOARD.massRider * this.body.weightX() / this.m, 0.1, 0);
     this.pos.set(p.x, k.y + 0.26, p.z); this.vel.set(k.vx, 0, k.vz); this.w.set(0, 0, 0);
     this.q.setFromAxisAngle(UP, k.h - Math.PI / 2);
+    if (dt) { this.body.t += dt; this.body.pose(dt, { gaze: new V3(1, 0, 0), up: new V3(0, 1, 0) }); }
     Object.assign(this.info, { speed: k.v, wet: true, airT: 0 });
   }
 

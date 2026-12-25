@@ -92,7 +92,7 @@ export class JetSki {
     this.g.quaternion.copy(tilt).multiply(yaw).multiply(att);
     // where the surfer is: on the seat behind the driver, on the sled, or out on the rope
     surfer.setOnSki(board.attach, this.g);
-    const towing = board.input.tow && !board.attach && (board.state === 'standing' || board.state === 'popping');
+    const towing = board.input.tow && !board.ropeDropped && !board.attach && (board.state === 'standing' || board.state === 'popping');
     this.rope.visible = towing;
     if (towing) {
       const hitch = new V(-1.6, 0.75, 0).applyMatrix4(this.g.matrixWorld);

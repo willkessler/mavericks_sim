@@ -89,9 +89,10 @@ export class Expert {
     const b = this.b, e = wrap(h - this.heading());
     const yaw = b.w.dot(b.up()), spd = b.speed();
     // positive steer = right turn = heading decreasing. Gentler and more damped at speed:
-    // the rail bites harder the faster you go.
+    // the rail bites harder the faster you go, and a turn takes a moment to build (he leans
+    // in, then the board follows), so he lets it come rather than cranking the rail over.
     const g = gain / (1 + spd / 7);
-    const raw = clamp(-e * g + yaw * (0.15 + spd * 0.02), -1, 1);
+    const raw = clamp(-e * g + yaw * (0.25 + spd * 0.03), -1, 1);
     // smooth hands: a rider doesn't flick rail-to-rail every few milliseconds
     const k = Math.min(1, (this._dt || 1 / 60) * 6);
     this.steerOut = (this.steerOut || 0) + (raw - (this.steerOut || 0)) * k;
@@ -348,6 +349,7 @@ export class Expert {
 
   _towIn(x, z) {
     const b = this.b, inp = b.input, ff = this.faceFrame(x, z), m = this.mem;
+    if (b.ropeDropped) { this.stats.missed++; this._abortTow(); return; } // he let go to stay on his feet
     const hs = Math.hypot(b.vel.x, b.vel.z), w = this.waveDir, perp = { x: -w.z, z: w.x }; // perp points to +x-ish (shoulder)
     if (perp.x < 0) { perp.x = -perp.x; perp.z = -perp.z; }
     const c = this._crestSpeed(x, z);
@@ -527,8 +529,10 @@ export class Expert {
       if (((inChannel || rocks) && this.phaseT > 3) || this.fadeT > 1.5) { this.setPhase('exit'); this.say(inChannel ? 'Kicks out into the channel' : rocks ? 'Pulls out before the rocks inside' : 'Wave backs off — kicks out', 'ride'); }
       else if (ahead < 10 && behind < 10 && this.phaseT > 1.5) { A = 22 * DEG; inp.paddle = 1; if (!this._closeoutSaid) { this.say('Section closes out ahead — straightens out', 'warn'); this._closeoutSaid = true; } }
     } else if (this.phase === 'exit') {
-      A = 165 * DEG; rate = 90; inp.back = 1;
-      if ((ff.frac > 0.85 || spd < 4) && this.phaseT > 0.8) { b.sitDown && b.sitDown(); }
+      // turns up the back of it and settles into the water behind: a drawn-out turn, weight
+      // centred (at 40 mph a snap turn with his weight thrown back would throw him)
+      A = 165 * DEG; rate = 50; if (spd < 10) inp.back = 1;
+      if ((ff.frac > 0.72 || spd < 7) && this.phaseT > 0.6) { b.sitDown && b.sitDown(); }
     }
     // slew the line angle toward the target
     const dA = rate * DEG * (this._dt || 1 / 60);
