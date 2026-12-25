@@ -87,6 +87,10 @@ export class SWE {
   step(dt) {
     const { nx, nz, dx, h, d, eta, u, v, tu, tv, fx, fz } = this, o = this.opts;
     const nxu = nx + 1, inv = dt / dx;
+    // The breaking/damping/relaxation constants are per step at the reference 1/40 s step;
+    // other step lengths scale them so the waves behave the same (fast-forward runs 1/20 s).
+    const fs = dt * 40, one = fs === 1;
+    const brkKeep = one ? 0.93 : Math.pow(0.93, fs), damp = o.breakDamp * fs, relax = one ? o.relax : 1 - Math.pow(1 - o.relax, fs);
     this.etaPrev.set(eta);
     this.u0.set(u); this.v0.set(v);
 
@@ -176,23 +180,23 @@ export class SWE {
       }
       // break on a steep front, or when the crest stands too tall for the depth (H/h ~ 0.8)
       const target = e > -0.5 ? Math.max(smoothstep(o.breakSteep, o.breakFull, s), s > 0.12 ? smoothstep(0.5, 0.68, e / d[k]) : 0) : 0;
-      brk[k] = Math.max(target, brk[k] * 0.93);
+      brk[k] = Math.max(target, brk[k] * brkKeep);
       if (brk[k] > 0.3) nb++;
       lap[k] = eta[k + 1] + eta[k - 1] + eta[k + nx] + eta[k - nx] - 4 * e;
       if (e > maxEta) maxEta = e;
     }
     // breaking dissipation (conservative Laplacian smoothing) + velocity damping
     for (let j = 1; j < nz - 1; j++) for (let i = 1; i < nx - 1; i++) {
-      const k = i + j * nx, c = o.baseDiffuse + o.breakDiffuse * brk[k];
+      const k = i + j * nx, c = (o.baseDiffuse + o.breakDiffuse * brk[k]) * fs;
       h[k] += 0.25 * c * lap[k]; eta[k] = h[k] - d[k];
     }
     for (let j = 0; j < nz; j++) for (let i = 1; i < nx; i++) {
       const b = 0.5 * (brk[i - 1 + j * nx] + brk[i + j * nx]);
-      if (b > 0) u[i + j * nxu] *= 1 - o.breakDamp * b;
+      if (b > 0) u[i + j * nxu] *= 1 - damp * b;
     }
     for (let j = 1; j < nz; j++) for (let i = 0; i < nx; i++) {
       const k = i + j * nx, b = 0.5 * (brk[k] + brk[k - nx]);
-      if (b > 0) v[k] *= 1 - o.breakDamp * b;
+      if (b > 0) v[k] *= 1 - damp * b;
     }
 
     // 4b) slope limiter: a non-dispersive model steepens fronts into near-vertical
@@ -200,7 +204,7 @@ export class SWE {
     // board needs a face, not a step. Conservative mass redistribution, angle-of-repose
     // style, caps |∇η| at slopeMax.
     {
-      const smax = o.slopeMax * dx, rel = 0.45;
+      const smax = o.slopeMax * dx, rel = Math.min(0.9, 0.45 * fs);
       for (let j = 1; j < nz - 1; j++) for (let i = 1; i < nx - 2; i++) {
         const k = i + j * nx, de = eta[k + 1] - eta[k], ex = Math.abs(de) - smax;
         if (ex > 0) { const m = 0.5 * ex * rel * Math.sign(de); h[k] += m; h[k + 1] -= m; eta[k] = h[k] - d[k]; eta[k + 1] = h[k + 1] - d[k + 1]; }
@@ -214,7 +218,7 @@ export class SWE {
     // 5) relaxation zones
     this.t += dt;
     this.swell.evalPrecomputed(this.pre, this.t, this.zE, this.zU, this.zV);
-    const zc = this.zoneCells, a = o.relax;
+    const zc = this.zoneCells, a = relax;
     for (let q = 0; q < zc.length; q++) {
       const k = zc[q], w = this.wT[k] * a;
       const ht = d[k] + this.zE[q];
@@ -272,20 +276,29 @@ export class SWE {
       thomas(ta, tb, tc, tr, n);
       for (let q = 0; q < n; q++) { const k = q + 1 + j * nxu; u[k] = u0[k] + tr[q]; }
     }
-    // columns: v at faces j = 1..nz-1
-    for (let i = 0; i < nx; i++) {
-      const n = nz - 1;
+    // columns: v at faces j = 1..nz-1. All columns are solved together, sweeping row by
+    // row (the same Thomas recurrences as thomas(), so identical results), so memory is
+    // walked in order instead of striding down one column at a time.
+    {
+      const n = nz - 1, N2 = nx * n;
+      if (!this.cb || this.cb.length !== N2) { this.cb = new Float64Array(N2); this.cr = new Float64Array(N2); this.cc = new Float64Array(N2); }
+      const CB = this.cb, CR = this.cr, CC = this.cc, kE = dt * B * G;
       for (let q = 0; q < n; q++) {
-        const j = q + 1, k = i + j * nx, kb = k - nx;
-        const dd = 0.5 * (d[kb] + d[k]), off = 1 - Math.max(brk[kb], brk[k]);
-        const c = alpha * dd * dd / dx2 * off;
-        ta[q] = -c; tb[q] = 1 + 2 * c; tc[q] = -c;
-        let ezz = 0;
-        if (j >= 2 && j <= nz - 2) ezz = (eta[k + nx] - 3 * eta[k] + 3 * eta[kb] - eta[kb - nx]) / dx3;
-        tr[q] = (v[k] - v0[k]) + dt * B * G * dd * dd * ezz * off;
+        const j = q + 1, row = q * nx, has = j >= 2 && j <= nz - 2;
+        for (let i = 0; i < nx; i++) {
+          const k = i + j * nx, kb = k - nx;
+          const dd = 0.5 * (d[kb] + d[k]), bk = brk[kb] > brk[k] ? brk[kb] : brk[k], off = 1 - bk;
+          const c = alpha * dd * dd / dx2 * off;
+          let ezz = 0;
+          if (has) ezz = (eta[k + nx] - 3 * eta[k] + 3 * eta[kb] - eta[kb - nx]) / dx3;
+          let b = 1 + 2 * c, r = (v[k] - v0[k]) + kE * dd * dd * ezz * off;
+          if (q > 0) { const p = row - nx + i, m = -c / CB[p]; b -= m * CC[p]; r -= m * CR[p]; }
+          CB[row + i] = b; CR[row + i] = r; CC[row + i] = -c;
+        }
       }
-      thomas(ta, tb, tc, tr, n);
-      for (let q = 0; q < n; q++) { const k = i + (q + 1) * nx; v[k] = v0[k] + tr[q]; }
+      for (let i = 0, row = (n - 1) * nx; i < nx; i++) CR[row + i] /= CB[row + i];
+      for (let q = n - 2; q >= 0; q--) { const row = q * nx; for (let i = 0; i < nx; i++) CR[row + i] = (CR[row + i] - CC[row + i] * CR[row + nx + i]) / CB[row + i]; }
+      for (let q = 0; q < n; q++) { const row = q * nx, base = (q + 1) * nx; for (let i = 0; i < nx; i++) v[base + i] = v0[base + i] + CR[row + i]; }
     }
   }
 

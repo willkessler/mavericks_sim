@@ -43,7 +43,7 @@ export class Expert {
   }
 
   say(text, kind = 'info') { this.events.push({ t: this.t, text, kind }); }
-  setPhase(p) { if (p !== this.phase) { this.phase = p; this.phaseT = 0; } }
+  setPhase(p) { if (p !== this.phase) { if (p === 'towIn' || p === 'turn' || p === 'wait') { this.lastGoT = this.t; this._lullSaid = false; } this.phase = p; this.phaseT = 0; } }
 
   // -------- ocean reading --------
   eta(x, z) { return this.sim.sample(x, z, this.s).eta; }
@@ -98,6 +98,14 @@ export class Expert {
     this.steerOut = (this.steerOut || 0) + (raw - (this.steerOut || 0)) * k;
     b.input.steer = this.steerOut;
     return e;
+  }
+
+  // how far he'll lower his standards: nothing for the first 40 s after a wave, then up to
+  // 1.4 m of crest over the next 70 s of waiting
+  _patience() {
+    const idle = this.t - (this.lastGoT ?? 0), p = clamp((idle - 40) / 70, 0, 1) * 1.4;
+    if (p > 0.7 && !this._lullSaid && this.phase === 'wait') { this._lullSaid = true; this.say('Long lull — they\'ll take a smaller one', 'set'); }
+    return p;
   }
 
   // -------- main update (call at physics or frame rate) --------
@@ -202,7 +210,7 @@ export class Expert {
       // whitewater coming at the lineup? duck under it
       this.sim.sample(x, z + 8, this.s);
       if (this.s.brk > 0.45 && this.s.foam > 0.3) { this.b.input.duck = true; return; }
-      if (inc.h > o.goAmp && inc.D < 95) {
+      if (inc.h > o.goAmp - 0.6 * this._patience() && inc.D < 95) {
         this.target = { h: inc.h, t: this.t };
         this.stats.waves++;
         this.say(`Turns for a set wave — ~${Math.round(inc.h * FT_PER_CREST)} ft face coming`, 'go');
@@ -246,7 +254,8 @@ export class Expert {
       this.inWaterT = (this.inWaterT || 0) + (this._dt || 1 / 60);
     }
     let cr = this.crestsSeaward(x, z);
-    const go = o.goAmp + 2.2; // tow teams only go on real set waves
+    // tow teams only go on real set waves — but after a long lull they'll take a smaller one
+    const go = o.goAmp + 2.2 - this._patience();
     // waves he has decided to let through: track them in and ignore them until they've passed
     if (this._skip) {
       const sD = this._skip.D0 - 14 * (this.t - this._skip.t0);

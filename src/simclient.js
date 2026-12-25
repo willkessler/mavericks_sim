@@ -40,8 +40,9 @@ export class SimClient {
       this.mode = 'main';
       this.core = createSimCore(this.opts);
       if (this.opts.warp) this.core.step(Math.round(this.opts.warp * 60), 1 / 60);
-      this.depth = this.core.depth; this.swellInfo = serializeComps(this.core.swell);
+      this.depth = Float32Array.from(this.core.depth); this.swellInfo = serializeComps(this.core.swell);
     }
+    this.depth0 = Float32Array.from(this.depth); this.tide = 0; // depth below the DEM datum; the tide adds to it
     this.f.d = this.depth;
     // initial fields (wait for them so the board spawns on the real surface)
     if (this.mode === 'worker') {
@@ -56,6 +57,8 @@ export class SimClient {
       Object.assign(this, { t: m.t, ms: m.ms, msSurf: m.msSurf, buoy: m.buoy, maxEta: m.maxEta });
       this.pending = false;
       this.onFields && this.onFields(this._lastN, this._lastDt);
+    } else if (m.type === 'snap') {
+      const cb = this._snapCb && this._snapCb.get(m.id); if (cb) { this._snapCb.delete(m.id); cb(m.snap); }
     } else if (m.type === 'swellChanged') {
       this.swellInfo = m.comps; this.onSwell && this.onSwell(m.comps);
     }
@@ -92,6 +95,40 @@ export class SimClient {
   }
   setSWE(params) { if (this.mode === 'main') Object.assign(this.core.sim.opts, params); else this.worker.postMessage({ type: 'swe', params }); }
   setSurf(params) { if (this.mode === 'main') Object.assign(this.core.surf.params, params); else this.worker.postMessage({ type: 'surf', params }); }
+
+  // still-water level above the DEM datum (m): the solver's depth grows by it
+  setTide(level) {
+    if (Math.abs(level - this.tide) < 1e-4) return;
+    if (this.mode === 'main') this.core.setTide(level); else this.worker.postMessage({ type: 'tide', level });
+    this._depthTo(level);
+  }
+  _depthTo(level) { this.tide = level; const d = this.depth, d0 = this.depth0; for (let k = 0; k < d.length; k++) d[k] = d0[k] + level; }
+
+  // quantized solver snapshot (for replays), as a promise
+  snap() {
+    if (this.mode === 'main') return Promise.resolve(this.core.snapshot());
+    this._snapCb = this._snapCb || new Map(); const id = (this._snapId = (this._snapId || 0) + 1);
+    return new Promise((res) => { this._snapCb.set(id, res); this.worker.postMessage({ type: 'snap', id }); });
+  }
+  // switch the solver to a replay's snapshot / back to the live session. The tide travels
+  // with the state, so the main-thread depth follows whatever the solver now has.
+  replay(snap) { return this._swap({ type: 'replay', snap }, snap.tide); }
+  live(tide) { return this._swap({ type: 'live' }, tide); }
+  _swap(msg, tide) {
+    if (this.pending) return false;
+    if (this.mode === 'main') {
+      if (msg.type === 'replay') { if (!this.core.live) this.core.saveLive(); this.core.restore(msg.snap); } else this.core.restoreLive();
+      this.swellInfo = serializeComps(this.core.swell); this.onSwell && this.onSwell(this.swellInfo);
+      this._depthTo(tide); this.core.write(this.cur); this.f = viewsOf(this.cur, this.N); this.f.d = this.depth; this.t = this.core.sim.t;
+      this.onFields && this.onFields(0, 0);
+      return true;
+    }
+    this.pending = true; this._lastN = 0;
+    const buf = this.spare; this.spare = null;
+    this.worker.postMessage({ ...msg, buf, tide }, [buf]);
+    this._depthTo(tide);
+    return true;
+  }
 
   // Board physics samples the latest fields through this
   sample(x, z, out = {}) { return sampleFields(this.f, x, z, out); }

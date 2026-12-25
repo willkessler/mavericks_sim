@@ -44,6 +44,8 @@ export class Wake {
     this.mesh.frustumCulled = false; this.mesh.renderOrder = 2;
   }
 
+  reset() { this.pts.length = 0; this.last = null; this.wasEmitting = false; this._build(); }
+
   // emitting: is the hull planing right now? (x, z) = tail position, speed m/s
   update(dt, emitting, x, z, speed, sample, heightAt) {
     const o = this.o, P = this.pts, s = this.s;

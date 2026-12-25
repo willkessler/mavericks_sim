@@ -6,6 +6,7 @@ import { Swell } from './swell.js';
 import { SWE } from './swe.js';
 import { SurfaceBuilder } from './surface.js';
 import { viewsOf } from './fields.js';
+import { takeSnapshot, restoreSnapshot, saveExact, restoreExact } from './snapshot.js';
 
 export function createSimCore(opts = {}) {
   const depth = buildDepthGrid(opts.seed ?? 7);
@@ -13,8 +14,8 @@ export function createSimCore(opts = {}) {
   const sim = new SWE(depth, swell, opts.swe || {});
   const surf = new SurfaceBuilder();
   const N = DOMAIN.NX * DOMAIN.NZ;
-  return {
-    sim, swell, surf, depth, N,
+  const core = {
+    sim, swell, surf, depth, N, tide: 0,
     step(n, dt) { const t0 = performance.now(); for (let i = 0; i < n; i++) sim.step(dt); return performance.now() - t0; },
     write(buf) {
       const v = viewsOf(buf, N);
@@ -22,6 +23,21 @@ export function createSimCore(opts = {}) {
       surf.build(sim, v);
     },
     setSwell(p) { Object.assign(swell.params, p); swell.build(); sim.rebuildSwell(); },
+    // the tide raises the still-water level: every cell gets deeper, the surface (eta) is
+    // measured from the new level, so the water column just thickens
+    setTide(level) {
+      const dl = level - core.tide; if (!dl) return;
+      const d = sim.d, h = sim.h; for (let k = 0; k < N; k++) { d[k] += dl; h[k] += dl; }
+      core.tide = level;
+    },
+    _swellTo(params) {
+      if (JSON.stringify(params) === JSON.stringify(swell.params)) return false;
+      swell.params = JSON.parse(JSON.stringify(params)); swell.build(); sim.rebuildSwell(); return true;
+    },
+    snapshot() { return takeSnapshot(sim, { tide: core.tide, swell: JSON.parse(JSON.stringify(swell.params)) }); },
+    restore(s) { const ch = core._swellTo(s.swell); core.setTide(s.tide); restoreSnapshot(sim, s); return ch; },
+    saveLive() { core.live = { ...saveExact(sim), tide: core.tide, swell: JSON.parse(JSON.stringify(swell.params)) }; },
+    restoreLive() { const o = core.live; if (!o) return false; const ch = core._swellTo(o.swell); core.setTide(o.tide); restoreExact(sim, o); core.live = null; return ch; },
     buoy() { return sim.sample(0, DOMAIN.LZ / 2 - 60).eta; },
     // aerated water stirred up by hulls (board and ski wakes): flat list x,z,amount
     addFoam(list) {
@@ -36,6 +52,7 @@ export function createSimCore(opts = {}) {
       }
     },
   };
+  return core;
 }
 
 if (typeof self !== 'undefined' && typeof window === 'undefined' && typeof self.postMessage === 'function') {
@@ -60,6 +77,20 @@ if (typeof self !== 'undefined' && typeof window === 'undefined' && typeof self.
       Object.assign(core.sim.opts, m.params);
     } else if (m.type === 'surf') {
       Object.assign(core.surf.params, m.params);
+    } else if (m.type === 'tide') {
+      core.setTide(m.level);
+    } else if (m.type === 'snap') {
+      const s = core.snapshot();
+      self.postMessage({ type: 'snap', id: m.id, snap: s }, [s.eta.buffer, s.u.buffer, s.v.buffer, s.brk.buffer, s.foam.buffer]);
+    } else if (m.type === 'replay') { // start a replay: park the live state, load the ride's
+      if (!core.live) core.saveLive();
+      const ch = core.restore(m.snap); core.write(m.buf);
+      if (ch) self.postMessage({ type: 'swellChanged', comps: serializeComps(core.swell) });
+      self.postMessage({ type: 'fields', buf: m.buf, t: core.sim.t, ms: 0, msSurf: 0, maxEta: 0, buoy: core.buoy() }, [m.buf]);
+    } else if (m.type === 'live') { // back to the live session
+      const ch = core.restoreLive(); core.write(m.buf);
+      if (ch) self.postMessage({ type: 'swellChanged', comps: serializeComps(core.swell) });
+      self.postMessage({ type: 'fields', buf: m.buf, t: core.sim.t, ms: 0, msSurf: 0, maxEta: 0, buoy: core.buoy() }, [m.buf]);
     }
   };
 }
