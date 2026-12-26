@@ -19,6 +19,17 @@ export function sampleFields(f, x, z, out = {}) {
   return out;
 }
 
+// The same, blended between two solver frames: `fa` (older) and `fb` (newer), a in [0,1]
+// from fa to fb. The water is drawn blended like this, so whatever floats on it samples it so too.
+const BLEND = ['eta', 'u', 'v', 'su', 'sv', 'deta', 'brk', 'foam', 'gx', 'gz'], _old = {};
+export function sampleBlend(fa, fb, a, x, z, out = {}) {
+  sampleFields(fb, x, z, out);
+  if (!fa || !(a < 1)) return out;
+  fa.d = fb.d; sampleFields(fa, x, z, _old);
+  for (const k of BLEND) out[k] = _old[k] + (out[k] - _old[k]) * a;
+  return out;
+}
+
 // Field layout for transfer between worker and main thread (Float32Array of LAYERS*N)
 export const LAYERS = ['eta', 'etaPrev', 'uc', 'vc', 'su', 'sv', 'brk', 'foam', 'dispX', 'dispZ', 'nrmX', 'nrmY', 'nrmZ', 'curl'];
 export const L = Object.fromEntries(LAYERS.map((n, i) => [n, i]));

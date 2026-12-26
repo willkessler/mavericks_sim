@@ -88,12 +88,18 @@ async function main() {
     let step = Math.min(sdt, client.t - boardT);
     if (boardT < client.t - 0.75) step = client.t - boardT; // catch up after a real stall (a hidden tab)
     if (step <= 0) return;
+    client.setView(boardT + step); // the water as drawn at the end of this step
     if (expert.enabled) expert.update(step); else { syncInput(); manualSki(); }
     skiSim.update(step);
     const nSub = Math.max(1, Math.ceil(step * 480));
-    for (let k = 0; k < nSub; k++) board.step(step / nSub, curDt);
-    boardT += step;
+    for (let k = 0; k < nSub; k++) { client.setView(boardT + step * (k + 1) / nSub); board.step(step / nSub, curDt); }
+    boardT += step; client.setView(boardT);
   }
+  // a solver frame becomes the newer of the pair being drawn (on a jump, both of them)
+  client.onCommit = (jump) => {
+    water.update(client.f); if (jump) water.update(client.f);
+    fieldsT0 = client.tPrev; fieldsT1 = client.tB;
+  };
   client.onFields = (n, dt) => {
     void n; void dt;
     if (reqAt) {
@@ -102,8 +108,7 @@ async function main() {
       solverCap += ((n * dt) / l - solverCap) * 0.15; // sim seconds it can make per real second
       reqAt = 0;
     }
-    water.update(client.f);
-    fieldsT0 = swapped ? client.t : fieldsT1; fieldsT1 = client.t; swapped = false;
+    swapped = false;
     if (replay && replay.keepReq) { replay.keys.push(client.t); replay.keepReq = false; }
     if (replay) return;
     buoyHist.push(client.buoy); if (buoyHist.length > 600) buoyHist.shift();
@@ -515,11 +520,12 @@ async function main() {
   setExpert(expert.enabled);
   caps.forEach((c) => c.el.remove()); caps.length = 0;
   caption(dayCaption || 'Mavericks, Pillar Point. Afternoon session — the tow teams are working the outside peak.', 'set');
-  const clock = new THREE.Clock();
-  window.__surf = { board, client, camera, state, setCam, expert, director, scene, water, far, dayState, hits, playHit, stopReplay, get replay() { return replay; }, get timing() { return { boardT, T0: fieldsT0, T1: fieldsT1, lerp: uniforms.uLerp.value, ct: client.t, pending: client.pending }; }, setClock, nowMs, snaps, recorder, finishHit };
+  // frame time from the display's own vsync timestamps (steady), not from when the code got to run
+  let lastTs = null;
+  window.__surf = { board, client, camera, surfer, state, setCam, expert, director, scene, water, far, dayState, hits, playHit, stopReplay, get replay() { return replay; }, get timing() { return { boardT, T0: fieldsT0, T1: fieldsT1, lerp: uniforms.uLerp.value, ct: client.t, pending: client.pending }; }, setClock, nowMs, snaps, recorder, finishHit };
   tick(true);
-  function frame() {
-    const dt = Math.min(clock.getDelta(), 0.1);
+  function frame(ts) {
+    const dt = lastTs == null || !(ts > lastTs) ? 1 / 60 : Math.min((ts - lastTs) / 1000, 0.1); lastTs = ts;
     // switching to / from a replay swaps the solver state, which needs the solver idle
     if (replayReq && !client.pending && beginReplay(replayReq)) replayReq = null;
     if (replay && replay.seekReq != null && !client.pending && !swapped) startSeek();
@@ -529,12 +535,12 @@ async function main() {
     let lim = Infinity;
     if (replay) { const d = replay.view.dtAt(client.t); curDt = d.dt; lim = d.until; } else curDt = state.timeScale > 1.5 ? FAST_DT : SIM_DT;
     // Self-clocked: what's drawn (the board's clock, or the replay's) is the master, and the
-    // solver is kept just far enough ahead of it to cover its own response time, a step or two at
-    // a time, so the water is always blended between the two frames either side of the drawn
-    // moment. Asking for big batches instead froze the scene while one was in flight, then
-    // jumped. If the solver can't keep up, the clock slows down smoothly rather than stuttering.
+    // solver is kept comfortably ahead of it, a step or two at a time; its frames wait in the
+    // client's queue and the water is drawn blended between the two either side of the drawn
+    // moment. Running it just barely ahead let the drawn clock catch it every few frames, and
+    // each time the surfer hitched. If the solver can't keep up, the clock slows down smoothly.
     const viewNow = replay ? replay.t : boardT, ahead = client.t - viewNow;
-    const need = Math.max(0.5 * curDt, solverLat * scale) + 0.25 * curDt;
+    const need = Math.max(1.5 * curDt, 1.6 * solverLat * scale + curDt);
     // replays keep a keyframe of the water every second or so, to scrub back to
     const keepNow = (n) => replay && !replay.keepReq && client.t + n * curDt >= replay.keys[replay.keys.length - 1] + 1 - 1e-6 && (replay.keepReq = true);
     const seeking = replay && replay.seek !== null;
@@ -549,12 +555,12 @@ async function main() {
       }
       replay.t = Math.min(client.t, replay.seek ?? client.t);
     } else if (!client.pending && !(replay ? replay.paused : state.paused) && !swapped && ahead < need) {
-      let n = Math.max(1, Math.min(2, Math.ceil((need + curDt - ahead) / curDt))); // small batches: a big one only makes a longer freeze
+      let n = Math.max(1, Math.min(2, Math.ceil((need + curDt - ahead) / curDt))); // small batches: the reply comes sooner
       if (lim < Infinity) n = Math.max(1, Math.min(n, Math.round((lim - client.t) / curDt))); // don't step across a recorded change
       if (!replay && curDt !== recorder.dtNow) recorder.dtChange(client.t, curDt);
       reqAt = performance.now(); client.request(n, curDt, keepNow(n));
     }
-    const rateT = ahead >= 0.2 * curDt ? 1 : Math.max(0.3, 0.3 + 0.7 * ahead / (0.2 * curDt)); // only when the buffer's really running out
+    const rateT = ahead >= 0.5 * curDt ? 1 : Math.max(0.3, 0.3 + 0.7 * ahead / (0.5 * curDt)); // only when the buffer's really running out
     clockRate += (rateT - clockRate) * Math.min(1, dt * (rateT < clockRate ? 3 : 1.5));
     // run no faster than the solver can sustain (a little under, so the buffer holds)
     const pace = Math.min(scale, Math.max(0.1, solverCap * 0.92));
@@ -573,12 +579,13 @@ async function main() {
     // what's drawn: the live board, ski and expert, or the replay's stand-ins
     const vb = replay ? replay.view.board : board, vk = replay ? replay.view.ski : skiSim, vx = replay ? replay.view.expert : expert;
     const viewT = replay ? replay.t : boardT;
+    client.setView(viewT); // everything below samples the water as it's drawn now
     if (sdt > 0) { spray.spawnFrom(client.f, sdt); spray.update(sdt, (x, z, o) => client.sample(x, z, o)); }
     // show the water at the board's clock: blend the last two solver frames
-    const span = Math.max(1e-4, fieldsT1 - fieldsT0), tShow = Math.min(fieldsT1, Math.max(fieldsT0, viewT));
-    uniforms.uLerp.value = (tShow - fieldsT0) / span; uniforms.uTime.value = tShow;
-    // The physics floats the board and ski on the newest solver frame; the water is drawn blended
-    // between frames and shifted sideways by the chop. Draw them on the water as it's drawn.
+    const span = fieldsT1 - fieldsT0, tShow = Math.min(fieldsT1, Math.max(fieldsT0, viewT));
+    uniforms.uLerp.value = span > 1e-6 ? (tShow - fieldsT0) / span : 1; uniforms.uTime.value = tShow;
+    // The physics floats the board and ski on the solver's water blended to the drawn moment (as
+    // the recording did); the drawn surface is also shifted sideways by the chop. Draw them on it.
     const lerpNow = uniforms.uLerp.value;
     const drawDy = (x, z) => { const d = water.drawnHeight(x, z, lerpNow) - client.sample(x, z, tmpS).eta; return Number.isFinite(d) ? Math.max(-1.2, Math.min(1.2, d)) : 0; };
     const fx = vb.state === 'wiped' && vb.wipe ? vb.wipe.rider : vb.pos;
