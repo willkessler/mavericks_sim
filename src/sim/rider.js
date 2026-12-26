@@ -67,6 +67,7 @@ export class RiderBody {
   weightX() { return this.mode === 'stand' ? this.mid + 0.12 * (this.trim || 0) : this.c.x; }
 
   reset(mode) {
+    this._visMode = null;
     this.mode = mode; this.t = 0; this.fault = null; this.badT = 0; this.highT = 0;
     this.cv.set(0, 0, 0); this.aHip.x = this.aHip.z = 0; this._want = null; this.cop.x = this.mid; this.cop.z = 0;
     if (mode === 'prone') this.c.set(0.1, this.deck(0.1) + 0.13, 0);
@@ -230,6 +231,20 @@ export class RiderBody {
     else if (this.mode === 'sit') this._sitPose(ctx);
     else if (this.mode === 'seat') this._seatPose(ctx);
     else if (this.mode === 'wipe') this._wipePose(ctx);
+    this._smoothJoints(pdt);
+  }
+
+  // What's drawn (and recorded for replays) is the solved pose smoothed a little while he's
+  // standing. The balance physics lets his COM, seen from the deck, jump for a step or two when a
+  // planing board skims off the 3 m water grid and its frame swings; drawn raw, his knees snapped
+  // bent and straight several times a second. Real moves (turns, pumping, soaking up a bump) are
+  // slower than this and come through. Drawing only: the physics and its balance checks use the
+  // pose as solved.
+  _smoothJoints(pdt) {
+    const raw = this._rawJoints(), vis = this._vis;
+    if (!vis || this.mode !== 'stand' || this._visMode !== 'stand') { this._vis = raw; this._visMode = this.mode; return; }
+    const k = 1 - Math.exp(-pdt / 0.09);
+    for (const n in raw) { if (vis[n].distanceToSquared(raw[n]) > 1) vis[n].copy(raw[n]); else vis[n].lerp(raw[n], k); }
   }
 
   _footTasks(tasks, w = 30) {
@@ -409,6 +424,10 @@ export class RiderBody {
 
   // joint positions for drawing, in the frame the pose was solved in
   joints() {
+    if (!this._vis) return this._rawJoints();
+    const o = {}; for (const n in this._vis) o[n] = this._vis[n].clone(); return o;
+  }
+  _rawJoints() {
     const sk = this.sk, P = (i) => new V3(sk.P[i * 3], sk.P[i * 3 + 1], sk.P[i * 3 + 2]), pt = (n) => new V3(...sk.pt(n));
     return {
       pelvis: P(NODE.pelvis), chest: P(NODE.neck), head: pt('head'),
