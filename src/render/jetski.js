@@ -3,6 +3,8 @@
 // sits with hands on the bars. While towing, a rope runs to the surfer's hands; on a
 // pickup the surfer lies on the sled behind the stern.
 import * as THREE from 'three';
+import { SKI } from '../sim/ski.js';
+const SKI_ROPE = SKI.rope; // rope length, hitch to handle (m)
 
 const V = THREE.Vector3;
 
@@ -75,16 +77,18 @@ export class JetSki {
       const kn = new V(-0.05, 0.86, sd * 0.3), ft = new V(-0.4, 0.45, sd * 0.47), hp = new V(-0.45, 0.8, sd * 0.12);
       this.g.add(capsule(0.07, hp, kn, suit), capsule(0.06, kn, ft, suit));
     }
-    this.rope = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new V(), new V(), new V()]), new THREE.LineBasicMaterial({ color: 0xffe9a0 }));
+    this.ropePts = Array.from({ length: 25 }, () => new V()); this.sag = 0.5;
+    this.rope = new THREE.Line(new THREE.BufferGeometry().setFromPoints(this.ropePts), new THREE.LineBasicMaterial({ color: 0xffe9a0 }));
     this.rope.frustumCulled = false;
     this.g.visible = false; this.rope.visible = false;
   }
   addTo(scene) { scene.add(this.g, this.rope); }
 
   // k: the Ski simulation (position, heading, speed, attitude)
-  update(k, board, surfer) {
+  // dy: shift from the physics' water to the water as drawn; hAt(x, z): height of the drawn water
+  update(k, board, surfer, dy = 0, hAt = null) {
     this.g.visible = true;
-    this.g.position.set(k.x, k.y - 0.1, k.z);
+    this.g.position.set(k.x, k.y - 0.1 + dy, k.z);
     // yaw (hull +x is the bow), then sit on the local water slope, then bank into turns and lift the bow
     const yaw = new THREE.Quaternion().setFromAxisAngle(new V(0, 1, 0), k.h - Math.PI / 2);
     const tilt = new THREE.Quaternion().setFromUnitVectors(new V(0, 1, 0), new V(-k.gx, 1, -k.gz).normalize());
@@ -95,10 +99,20 @@ export class JetSki {
     const towing = board.input.tow && !board.ropeDropped && !board.attach && (board.state === 'standing' || board.state === 'popping');
     this.rope.visible = towing;
     if (towing) {
+      this.g.updateMatrixWorld();
       const hitch = new V(-1.6, 0.75, 0).applyMatrix4(this.g.matrixWorld);
       const hand = new V(); surfer.parts.handL.getWorldPosition(hand);
-      const mid = hitch.clone().lerp(hand, 0.5); if (!board.ropeTaut) mid.y -= 0.6;
-      this.rope.geometry.setFromPoints([hitch, mid, hand]);
+      // a rope hangs in a curve: the slack (rope length less the span) sets how deep (a shallow
+      // parabola of that arc length sags sqrt(3·span·slack/8)); under load it pulls nearly straight
+      const d = hitch.distanceTo(hand), slack = Math.max(0, SKI_ROPE - d);
+      const want = board.ropeTaut ? 0.012 * d : Math.max(0.012 * d, Math.sqrt(3 * d * slack / 8));
+      this.sag += (want - this.sag) * 0.25;
+      const P = this.ropePts, n = P.length - 1;
+      for (let i = 0; i <= n; i++) {
+        const t = i / n; P[i].copy(hitch).lerp(hand, t); P[i].y -= 4 * this.sag * t * (1 - t);
+        if (hAt) { const w = hAt(P[i].x, P[i].z) + 0.03; if (P[i].y < w) P[i].y = w; } // slack rope lies on the water
+      }
+      this.rope.geometry.setFromPoints(P);
     }
   }
 }

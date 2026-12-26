@@ -638,6 +638,21 @@ export class Expert {
     return big ? big.D / c : Infinity;
   }
 
+  // A driver never cuts across his rider's line: look ~3 s ahead along both paths and, if they'd
+  // come within a few board lengths, swing away from his line and out toward the back of the wave.
+  _skiAvoid() {
+    const k = this.ski, b = this.b;
+    if (b.attach || b.state === 'wiped' || b.state === 'prone') return;
+    const kf = k.fwd(), kvx = kf.x * k.v, kvz = kf.z * k.v, bvx = b.vel.x, bvz = b.vel.z;
+    let dmin = 1e9;
+    for (let t = 0; t <= 3; t += 0.25) dmin = Math.min(dmin, Math.hypot(k.x + kvx * t - b.pos.x - bvx * t, k.z + kvz * t - b.pos.z - bvz * t));
+    if (dmin > 14) return;
+    const sp = Math.hypot(bvx, bvz) || 1, ux = bvx / sp, uz = bvz / sp;
+    const side = ((k.x - b.pos.x) * -uz + (k.z - b.pos.z) * ux) >= 0 ? 1 : -1; // which side of his line it's on
+    const w = this.waveDir, ax = -uz * side * 0.75 - w.x * 0.55, az = ux * side * 0.75 - w.z * 0.55;
+    k.cmd.h = Math.atan2(ax, az); k.cmd.v = Math.max(k.cmd.v, 14);
+  }
+
   _driveSki(dt) {
     const k = this.ski, b = this.b, o = this.o, P = this.mem.peak, C = this.channel, w = this.waveDir;
     const perp = { x: -w.z, z: w.x }; if (perp.x < 0) { perp.x = -perp.x; perp.z = -perp.z; }
@@ -661,16 +676,20 @@ export class Expert {
       }
       case 'clear': {
         // after the whip: peel off over the shoulder and out the back, clear of the wave
-        if (!this.clearPt) this.clearPt = { x: k.x + perp.x * 40 - w.x * 55, z: k.z + perp.z * 40 - w.z * 55 };
+        // mostly straight out the back, staying on its own side of him: never back across his line
+        if (!this.clearPt) { const rp = this._riderPos(), sd = ((k.x - rp.x) * perp.x + (k.z - rp.z) * perp.z) >= 0 ? 1 : -1;
+          this.clearPt = { x: k.x + perp.x * 20 * sd - w.x * 60, z: k.z + perp.z * 20 * sd - w.z * 60 }; }
         const d = k.goTo(this.clearPt.x, this.clearPt.z, 4, 18);
         say('clear', 'Driver peels off over the shoulder');
         if (d < 10 || this.skiT > 8) { this.clearPt = null; this.setSki('standby'); }
+        this._skiAvoid();
         break;
       }
       case 'standby': {
         // shadow the ride from outside the wave, ready to go in
         const r = this._riderPos(), S = { x: clamp(r.x + perp.x * 25 - w.x * 70, -DOMAIN.W / 2 + 40, DOMAIN.W / 2 - 40), z: clamp(r.z + perp.z * 25 - w.z * 70, -DOMAIN.LZ / 2 + 60, DOMAIN.LZ / 2 - 60) };
         k.goTo(S.x, S.z, 0, 16);
+        this._skiAvoid();
         if (this.phase === 'afterRide' || this.phase === 'wiped' || this.phase === 'wait') this.setSki('rescue');
         break;
       }

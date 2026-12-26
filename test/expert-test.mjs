@@ -15,6 +15,7 @@ let lastPhase = '', lastState = '';
 const DT = 1 / +(process.env.HZ || 40), NB = Math.round(DT * 480); // solver step (the page runs 1/40 s, 1/20 s when fast-forwarding)
 for (let n = 0; n < mins * 60 / DT; n++) {
   sim.step(DT);
+  if (ex.ride && ['drop', 'bottomTurn', 'trim'].includes(ex.phase) && !b.attach) { const d = Math.hypot(ski.x - b.pos.x, ski.z - b.pos.z); ex.ride.skiMin = Math.min(ex.ride.skiMin ?? 1e9, d); }
   if (ex.ride && ex.phase === 'trim' && b.state === 'standing') { const ff = ex.faceFrame(b.pos.x, b.pos.z), r = ex.ride, hv = Math.hypot(b.vel.x, b.vel.z) || 1;
     const A = Math.acos(Math.max(-1, Math.min(1, (b.vel.x * ff.dx + b.vel.z * ff.dz) / hv))) * 57.3;
     r.mT = (r.mT || 0) + DT; r.mF = (r.mF || 0) + ff.frac * DT; r.mHi = (r.mHi || 0) + (ff.frac > 0.65 ? DT : 0); r.mA = (r.mA || 0) + A * DT; r.mPar = (r.mPar || 0) + (A > 75 ? DT : 0); }
@@ -37,5 +38,5 @@ for (let n = 0; n < mins * 60 / DT; n++) {
   }
 }
 const r = ex.stats.rides;
-for (const x of r) if (x.mT) console.log(`  ride ${x.dur.toFixed(1)}s ${x.how}: trim ${x.mT.toFixed(1)}s, mean frac ${(x.mF / x.mT).toFixed(2)}, near lip ${(100 * x.mHi / x.mT).toFixed(0)}%, mean angle off fall line ${(x.mA / x.mT).toFixed(0)}°, >75° ${(100 * x.mPar / x.mT).toFixed(0)}%`);
+for (const x of r) if (x.mT) console.log(`  ride ${x.dur.toFixed(1)}s ${x.how}: trim ${x.mT.toFixed(1)}s, mean frac ${(x.mF / x.mT).toFixed(2)}, near lip ${(100 * x.mHi / x.mT).toFixed(0)}%, mean angle off fall line ${(x.mA / x.mT).toFixed(0)}°, >75° ${(100 * x.mPar / x.mT).toFixed(0)}%, ski closest ${(x.skiMin ?? 0).toFixed(1)} m`);
 console.log(`\nwaves gone for ${ex.stats.waves}, rides ${r.length} (${r.map(x => `${x.dur.toFixed(1)}s/${x.how}`).join(', ')}), wipeouts ${ex.stats.wipeouts}, missed ${ex.stats.missed}, max ${ex.stats.maxSpeed.toFixed(1)} m/s`);

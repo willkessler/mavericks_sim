@@ -50,8 +50,10 @@ export class Recorder {
 
 // How good a ride was, for ranking the hits: time on the wave, size of the wave, speed;
 // a wipeout after a real ride still counts (big-wave highlight reels are half wipeouts)
+// How good a ride was, for ranking the hit list: at Mavericks the size of the wave counts most,
+// then how long he rode it; a wipeout counts a bit less than making it.
 export function scoreRide(r) {
-  return r.dur * (1 + r.faceFt / 25) * (1 + r.mph / 60) * (r.how === 'wipeout' ? 0.8 : 1);
+  return Math.pow(Math.max(1, r.faceFt), 1.6) * Math.sqrt(Math.max(0, r.dur)) * (r.how === 'wipeout' ? 0.85 : 1) / 100;
 }
 
 // Stats for the hit list, from the expert's ride record
@@ -98,6 +100,8 @@ export class ReplayView {
     while (i < D.length - 1 && D[i + 1][0] <= t + 1e-9) i++;
     return { dt: D[i][1], until: i < D.length - 1 ? D[i + 1][0] : Infinity };
   }
+  // after a jump in time: captions resume from there (none of the skipped ones replayed)
+  seekEvents(t) { const E = this.hit.events || []; this.ev = 0; while (this.ev < E.length && E[this.ev].t <= t) this.ev++; }
   get t0() { return this.frames[0][0]; }
   get t1() { return this.frames[this.frames.length - 1][0]; }
 

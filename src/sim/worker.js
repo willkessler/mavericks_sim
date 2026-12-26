@@ -37,6 +37,10 @@ export function createSimCore(opts = {}) {
     snapshot() { return takeSnapshot(sim, { tide: core.tide, swell: JSON.parse(JSON.stringify(swell.params)) }); },
     restore(s) { const ch = core._swellTo(s.swell); core.setTide(s.tide); restoreSnapshot(sim, s); return ch; },
     saveLive() { core.live = { ...saveExact(sim), tide: core.tide, swell: JSON.parse(JSON.stringify(swell.params)) }; },
+    // replay keyframes (scrubbing): quantized states every second or so of the replay, to jump back to
+    keys: [],
+    keep() { const k = core.snapshot(); core.keys = core.keys.filter((o) => Math.abs(o.t - k.t) > 1e-6); core.keys.push(k); },
+    seekKey(kt) { let best = null; for (const o of core.keys) if (o.t <= kt + 1e-6 && (!best || o.t > best.t)) best = o; if (!best) return false; core.restore(best); return true; },
     restoreLive() { const o = core.live; if (!o) return false; const ch = core._swellTo(o.swell); core.setTide(o.tide); restoreExact(sim, o); core.live = null; return ch; },
     buoy() { return sim.sample(0, DOMAIN.LZ / 2 - 60).eta; },
     // aerated water stirred up by hulls (board and ski wakes): flat list x,z,amount
@@ -47,7 +51,7 @@ export function createSimCore(opts = {}) {
         const i0 = Math.floor(fi), j0 = Math.floor(fj), ti = fi - i0, tj = fj - j0;
         for (const [di, dj, wgt] of [[0, 0, (1 - ti) * (1 - tj)], [1, 0, ti * (1 - tj)], [0, 1, (1 - ti) * tj], [1, 1, ti * tj]]) {
           const i = i0 + di, j = j0 + dj; if (i < 1 || j < 1 || i >= NX - 1 || j >= NZ - 1) continue;
-          const k = i + j * NX; f[k] = Math.min(Math.max(f[k], 0.55), f[k] + a * wgt); // wakes: thin foam, never whitewater-thick
+          const k = i + j * NX; f[k] = Math.min(Math.max(f[k], 0.3), f[k] + a * wgt); // wakes: a faint trace, never whitewater-thick
         }
       }
     },
@@ -66,6 +70,7 @@ if (typeof self !== 'undefined' && typeof window === 'undefined' && typeof self.
     } else if (m.type === 'step') {
       if (m.foam && m.foam.length) core.addFoam(m.foam);
       const ms = core.step(m.n, m.dt);
+      if (m.keep) core.keep();
       const t1 = performance.now();
       core.write(m.buf);
       const msSurf = performance.now() - t1;
@@ -84,11 +89,14 @@ if (typeof self !== 'undefined' && typeof window === 'undefined' && typeof self.
       self.postMessage({ type: 'snap', id: m.id, snap: s }, [s.eta.buffer, s.u.buffer, s.v.buffer, s.brk.buffer, s.foam.buffer]);
     } else if (m.type === 'replay') { // start a replay: park the live state, load the ride's
       if (!core.live) core.saveLive();
-      const ch = core.restore(m.snap); core.write(m.buf);
+      const ch = core.restore(m.snap); core.write(m.buf); core.keys = [m.snap];
       if (ch) self.postMessage({ type: 'swellChanged', comps: serializeComps(core.swell) });
       self.postMessage({ type: 'fields', buf: m.buf, t: core.sim.t, ms: 0, msSurf: 0, maxEta: 0, buoy: core.buoy() }, [m.buf]);
+    } else if (m.type === 'seek') { // scrubbing a replay: back to a keyframe
+      core.seekKey(m.kt); core.write(m.buf);
+      self.postMessage({ type: 'fields', buf: m.buf, t: core.sim.t, ms: 0, msSurf: 0, maxEta: 0, buoy: core.buoy() }, [m.buf]);
     } else if (m.type === 'live') { // back to the live session
-      const ch = core.restoreLive(); core.write(m.buf);
+      const ch = core.restoreLive(); core.write(m.buf); core.keys = [];
       if (ch) self.postMessage({ type: 'swellChanged', comps: serializeComps(core.swell) });
       self.postMessage({ type: 'fields', buf: m.buf, t: core.sim.t, ms: 0, msSurf: 0, maxEta: 0, buoy: core.buoy() }, [m.buf]);
     }

@@ -16,7 +16,7 @@ import { Director, CAM_MODES, CLIFF_POS } from './render/director.js';
 import { parseNDBC, swellFromRecord, windInFrame, sunInFrame } from './sim/buoy.js';
 import { DAYS } from './data/days.js';
 import { tideAt, tideTurns, pacificParts, pacificTime, clockLabel, ft } from './sim/tide.js';
-import { Recorder, ReplayView, rideMeta, unpackFrames, packFrames } from './sim/replay.js';
+import { Recorder, ReplayView, rideMeta, scoreRide, unpackFrames, packFrames } from './sim/replay.js';
 import { unpackSnapshot, packSnapshot } from './sim/snapshot.js';
 import { DOMAIN } from './sim/config.js';
 import { HITS } from './data/hits.js';
@@ -57,8 +57,8 @@ async function main() {
   const surfer = new SurferModel(); surfer.addTo(scene);
   const ski = new JetSki(); ski.addTo(scene);
   const spray = new Spray(); scene.add(spray.points);
-  const boardWake = new Wake({ width: 0.35, spread: 0.45, life: 12, spacing: 0.6 });
-  const skiWake = new Wake({ width: 0.7, spread: 0.6, life: 8, spacing: 1.2, strength: 0.6 });
+  const boardWake = new Wake({ angle: 8, arm: 0.12, centre: 0.28, maxOff: 4, life: 12, spacing: 0.5 });
+  const skiWake = new Wake({ angle: 16, arm: 0.22, centre: 0.6, maxOff: 9, life: 9, spacing: 1, strength: 0.75 });
   scene.add(boardWake.mesh, skiWake.mesh);
   const minimap = new Minimap($('map'), client.depth0);
 
@@ -81,11 +81,12 @@ async function main() {
   // Board physics runs every rendered frame (smooth motion), against the latest wave
   // fields; it's kept within a couple of solver steps of the wave solver's clock.
   let curDt = SIM_DT, boardT = client.t, fieldsT0 = client.t, fieldsT1 = client.t, swapped = false;
+  let solverLat = 0.02, solverCap = 3, reqAt = 0, clockRate = 1, seatDy = 0; // solver response time (s, smoothed) and the drawn clock's pace
   let replay = null, replayReq = null; // the greatest-hits replay being shown (the live session is parked meanwhile)
   const recorder = new Recorder();
   function stepBoard(sdt) {
-    let step = Math.min(sdt, client.t + 2 * curDt - boardT);
-    if (boardT < client.t - 0.15) step = client.t - boardT; // catch up after a stall
+    let step = Math.min(sdt, client.t - boardT);
+    if (boardT < client.t - 0.75) step = client.t - boardT; // catch up after a real stall (a hidden tab)
     if (step <= 0) return;
     if (expert.enabled) expert.update(step); else { syncInput(); manualSki(); }
     skiSim.update(step);
@@ -95,8 +96,15 @@ async function main() {
   }
   client.onFields = (n, dt) => {
     void n; void dt;
+    if (reqAt) {
+      const l = Math.max(1e-3, Math.min(0.25, (performance.now() - reqAt) / 1000));
+      solverLat += (l - solverLat) * 0.2;
+      solverCap += ((n * dt) / l - solverCap) * 0.15; // sim seconds it can make per real second
+      reqAt = 0;
+    }
     water.update(client.f);
     fieldsT0 = swapped ? client.t : fieldsT1; fieldsT1 = client.t; swapped = false;
+    if (replay && replay.keepReq) { replay.keys.push(client.t); replay.keepReq = false; }
     if (replay) return;
     buoyHist.push(client.buoy); if (buoyHist.length > 600) buoyHist.shift();
     if (board.message && /Wipe|Buried|Washed|Pearled|Caught|Thrown|Lost bal|Flipped|landing|Surfaces|Wave \d/.test(board.message)) recorder.event(boardT, board.message.replace(/ — press any move key to climb back on/, ''), board.state === 'wiped' ? 'wipe' : 'info');
@@ -166,6 +174,8 @@ async function main() {
     if (e.target && e.target.tagName === 'INPUT') return;
     if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) e.preventDefault();
     if (!state.started) start();
+    if (replay && (e.code === 'Space' || e.code === 'KeyP')) { if (!e.repeat) toggleReplayPause(); return; }
+    if (replay && (e.code === 'ArrowLeft' || e.code === 'ArrowRight')) { seekTo((replay.seekReq ?? replay.seek ?? replay.t) + (e.code === 'ArrowLeft' ? -5 : 5)); return; }
     if (e.repeat) return;
     keys.add(e.code);
     if (e.code === 'KeyM') setExpert(!expert.enabled);
@@ -345,7 +355,7 @@ async function main() {
     const hit = { id: 'h' + (++hitSeq), meta: p.meta, snap: sn, frames: clip.frames, events: clip.events, dts: recorder.dtsFrom(sn.t), isNew: true };
     hits.push(hit);
     // keep the best dozen of the session (bundled classics always stay)
-    const mine = hits.filter((h) => !h.meta.bundled).sort((a, b) => b.meta.score - a.meta.score);
+    const mine = hits.filter((h) => !h.meta.bundled).sort((a, b) => scoreRide(b.meta) - scoreRide(a.meta));
     for (const h of mine.slice(12)) { hits.splice(hits.indexOf(h), 1); store.del(h.id); }
     if (!hits.includes(hit)) return;
     store.put(hit);
@@ -359,12 +369,12 @@ async function main() {
 
   function renderHits() {
     const list = $('hitList'); list.innerHTML = '';
-    const sorted = hits.slice().sort((a, b) => (b.meta.score - a.meta.score));
+    const sorted = hits.slice().sort((a, b) => scoreRide(b.meta) - scoreRide(a.meta)); // best first (re-scored, so older saves sort the same way)
     $('hitsN').textContent = sorted.length ? `${sorted.length}` : '';
     for (const h of sorted) {
       const m = h.meta, row = document.createElement('div');
       row.className = 'hit' + (replay && replay.hit === h ? ' on' : '') + (h.isNew ? ' new' : '');
-      row.innerHTML = `<span class="pl">▶</span><div><div class="l1">${m.faceFt} ft ${m.dir} · ${m.tow ? 'tow' : 'paddle'} · ${Math.round(m.dur)} s · ${m.mph} mph</div><div class="l2">${m.how === 'wipeout' ? 'wiped out' : 'kicked out'}${m.you ? ' · your ride' : ''}${m.bundled ? ' · classic' : m.saved ? ' · earlier visit' : ''} · ${m.when || ''}</div></div>`;
+      row.innerHTML = `<span class="pl">▶</span><div><div class="l1"><span class="rk">${sorted.indexOf(h) + 1}</span>${m.faceFt} ft ${m.dir} · ${m.tow ? 'tow' : 'paddle'} · ${Math.round(m.dur)} s · ${m.mph} mph</div><div class="l2">${m.how === 'wipeout' ? 'wiped out' : 'kicked out'}${m.you ? ' · your ride' : ''}${m.bundled ? ' · classic' : m.saved ? ' · earlier visit' : ''} · ${m.when || ''}</div></div>`;
       row.addEventListener('click', () => { if (replay && replay.hit === h) stopReplay(); else playHit(h); });
       list.appendChild(row);
     }
@@ -413,19 +423,56 @@ async function main() {
     const live = replay ? replay.live : { tide: client.tide, paused: state.paused };
     if (!client.replay(h.snap)) return false;
     swapped = true;
-    replay = { hit: h, view: new ReplayView(h), t: h.snap.t, live };
+    replay = { hit: h, view: new ReplayView(h), t: h.snap.t, live, keys: [h.snap.t], keepReq: false, seek: null, seekReq: null, paused: false };
     boardWake.reset(); skiWake.reset(); spray.points.visible = true;
     for (const c of caps) c.el.remove(); caps.length = 0;
     const m = h.meta;
     $('replay').style.display = ''; $('replayTxt').textContent = `${m.faceFt} ft ${m.dir} · ${m.tow ? 'tow-in' : 'paddle-in'} · ${Math.round(m.dur)} s · top speed ${m.mph} mph${m.when ? ' · ' + m.when : ''}`;
-    director.setMode('auto'); guiState.camera = 'auto'; gui.controllersRecursive().forEach((c) => c.updateDisplay());
+    director.replay = true; director.setMode('auto'); guiState.camera = 'auto'; gui.controllersRecursive().forEach((c) => c.updateDisplay());
     renderHits(); return true;
   }
+  // ---- scrubbing ----
+  // Jumping back restores the solver's nearest keyframe (one every second of the replay) and
+  // re-runs the water from there; jumping ahead runs it forward as fast as it goes. The board,
+  // rider and ski are recorded, so they're simply posed at the new time.
+  function seekTo(T) {
+    if (!replay) return;
+    const lo = replay.keys[0], hi = replay.view.t1;
+    replay.seekReq = Math.max(lo, Math.min(hi, T)); replay.paused = replay.seekReq >= hi - 1e-3 ? true : replay.paused;
+  }
+  function startSeek() { // solver idle: decide how to get to replay.seekReq
+    const T = replay.seekReq; replay.seekReq = null;
+    replay.view.seekEvents(T); for (const c of caps) c.el.remove(); caps.length = 0;
+    let kf = replay.keys[0]; for (const k of replay.keys) if (k <= T + 1e-6) kf = Math.max(kf, k);
+    // already on the way there, or as close as the nearest keyframe: just run forward
+    if (T >= client.t - 1e-6 && client.t >= kf - 1e-6) { replay.seek = T; return; }
+    if (client.seek(kf)) { swapped = true; replay.seek = T; replay.t = kf; boardWake.reset(); skiWake.reset(); }
+  }
+  function toggleReplayPause() {
+    if (!replay) return;
+    if (replay.paused && replay.t >= replay.view.t1 - 1e-3) { seekTo(replay.keys[0]); replay.paused = false; return; } // at the end: play again
+    replay.paused = !replay.paused;
+  }
+  let scrubDrag = false;
+  function scrubUI() {
+    const v = replay.view, lo = replay.keys[0], span = Math.max(1e-3, v.t1 - lo);
+    const t = scrubDrag ? lo + (+$('rpBar').value / 1000) * span : (replay.seekReq ?? replay.seek ?? replay.t);
+    if (!scrubDrag) $('rpBar').value = Math.round(1000 * (t - lo) / span);
+    $('rpTime').textContent = `${replay.seek !== null || replay.seekReq != null ? 'seeking… ' : ''}${(t - lo).toFixed(1)} / ${span.toFixed(1)} s`;
+    $('rpPlay').textContent = replay.paused ? (replay.t >= v.t1 - 1e-3 ? '↺' : '▶') : '❚❚';
+  }
+  $('rpBar').addEventListener('input', () => { scrubDrag = true; });
+  $('rpBar').addEventListener('change', () => { scrubDrag = false; if (replay) seekTo(replay.keys[0] + (+$('rpBar').value / 1000) * (replay.view.t1 - replay.keys[0])); });
+  $('rpPlay').addEventListener('click', () => toggleReplayPause());
+  $('rpBack').addEventListener('click', () => replay && seekTo((replay.seekReq ?? replay.seek ?? replay.t) - 5));
+  $('rpFwd').addEventListener('click', () => replay && seekTo((replay.seekReq ?? replay.seek ?? replay.t) + 5));
+  $('rpRestart').addEventListener('click', () => { if (replay) { seekTo(replay.keys[0]); replay.paused = false; } });
+
   let stopReq = false;
   function stopReplay() { stopReq = true; replayReq = null; }
   function endReplay() {
     if (!client.live(replay.live.tide)) return false;
-    swapped = true; replay = null; stopReq = false;
+    swapped = true; replay = null; stopReq = false; director.replay = false; director._cut = true;
     boardWake.reset(); skiWake.reset();
     for (const c of caps) c.el.remove(); caps.length = 0;
     $('replay').style.display = 'none'; caption('Back to the live session', 'info');
@@ -469,31 +516,54 @@ async function main() {
   caps.forEach((c) => c.el.remove()); caps.length = 0;
   caption(dayCaption || 'Mavericks, Pillar Point. Afternoon session — the tow teams are working the outside peak.', 'set');
   const clock = new THREE.Clock();
-  let acc = 0;
-  window.__surf = { board, client, camera, state, setCam, expert, director, scene, water, far, dayState, hits, playHit, stopReplay, get replay() { return replay; }, setClock, nowMs, snaps, recorder, finishHit };
+  window.__surf = { board, client, camera, state, setCam, expert, director, scene, water, far, dayState, hits, playHit, stopReplay, get replay() { return replay; }, get timing() { return { boardT, T0: fieldsT0, T1: fieldsT1, lerp: uniforms.uLerp.value, ct: client.t, pending: client.pending }; }, setClock, nowMs, snaps, recorder, finishHit };
   tick(true);
   function frame() {
     const dt = Math.min(clock.getDelta(), 0.1);
     // switching to / from a replay swaps the solver state, which needs the solver idle
     if (replayReq && !client.pending && beginReplay(replayReq)) replayReq = null;
+    if (replay && replay.seekReq != null && !client.pending && !swapped) startSeek();
     if (stopReq && replay && !client.pending) endReplay();
     const scale = replay ? 1 : state.timeScale; // replays play at real time
-    if (!state.paused && !swapped) acc += dt * scale;
     // solver step: what the live session needs, or in a replay whatever the recording ran at
     let lim = Infinity;
     if (replay) { const d = replay.view.dtAt(client.t); curDt = d.dt; lim = d.until; } else curDt = state.timeScale > 1.5 ? FAST_DT : SIM_DT;
-    if (acc > 0.2) acc = 0.2; // let a fast session catch up after a slow frame, but not forever
-    let n = Math.floor(acc / curDt);
-    if (n > 0 && lim < Infinity) n = Math.max(1, Math.min(n, Math.round((lim - client.t) / curDt))); // don't step across a recorded change
-    if (n > 0 && !client.pending) {
+    // Self-clocked: what's drawn (the board's clock, or the replay's) is the master, and the
+    // solver is kept just far enough ahead of it to cover its own response time, a step or two at
+    // a time, so the water is always blended between the two frames either side of the drawn
+    // moment. Asking for big batches instead froze the scene while one was in flight, then
+    // jumped. If the solver can't keep up, the clock slows down smoothly rather than stuttering.
+    const viewNow = replay ? replay.t : boardT, ahead = client.t - viewNow;
+    const need = Math.max(0.5 * curDt, solverLat * scale) + 0.25 * curDt;
+    // replays keep a keyframe of the water every second or so, to scrub back to
+    const keepNow = (n) => replay && !replay.keepReq && client.t + n * curDt >= replay.keys[replay.keys.length - 1] + 1 - 1e-6 && (replay.keepReq = true);
+    const seeking = replay && replay.seek !== null;
+    if (seeking) { // run the water forward to where the scrubber was dropped, as fast as it goes
+      if (!client.pending && !swapped) {
+        if (client.t >= replay.seek - 1e-6) { replay.t = client.t; replay.seek = null; boardWake.reset(); skiWake.reset(); }
+        else {
+          let n = Math.max(1, Math.min(8, Math.round((replay.seek - client.t) / curDt)));
+          if (lim < Infinity) n = Math.max(1, Math.min(n, Math.round((lim - client.t) / curDt)));
+          client.request(n, curDt, keepNow(n));
+        }
+      }
+      replay.t = Math.min(client.t, replay.seek ?? client.t);
+    } else if (!client.pending && !(replay ? replay.paused : state.paused) && !swapped && ahead < need) {
+      let n = Math.max(1, Math.min(2, Math.ceil((need + curDt - ahead) / curDt))); // small batches: a big one only makes a longer freeze
+      if (lim < Infinity) n = Math.max(1, Math.min(n, Math.round((lim - client.t) / curDt))); // don't step across a recorded change
       if (!replay && curDt !== recorder.dtNow) recorder.dtChange(client.t, curDt);
-      client.request(n, curDt); acc -= n * curDt;
+      reqAt = performance.now(); client.request(n, curDt, keepNow(n));
     }
-    const sdt = state.paused || swapped ? 0 : dt * scale;
+    const rateT = ahead >= 0.2 * curDt ? 1 : Math.max(0.3, 0.3 + 0.7 * ahead / (0.2 * curDt)); // only when the buffer's really running out
+    clockRate += (rateT - clockRate) * Math.min(1, dt * (rateT < clockRate ? 3 : 1.5));
+    // run no faster than the solver can sustain (a little under, so the buffer holds)
+    const pace = Math.min(scale, Math.max(0.1, solverCap * 0.92));
+    const sdt = (replay ? replay.paused || seeking : state.paused) || swapped ? 0 : Math.max(0, Math.min(dt * pace * clockRate, ahead));
     if (replay) {
-      if (sdt > 0) replay.t = Math.min(replay.t + sdt, client.t + 2 * curDt);
-      for (const e of replay.view.at(replay.t)) caption(e.text, e.kind);
-      if (replay.t >= replay.view.t1 && !stopReq) stopReplay();
+      if (sdt > 0) replay.t = Math.min(replay.t + sdt, client.t);
+      for (const e of replay.view.at(replay.t)) if (!seeking) caption(e.text, e.kind);
+      if (replay.t >= replay.view.t1 - 1e-3 && !replay.paused && !seeking) replay.paused = true; // stop at the end, like a video
+      scrubUI();
     } else {
       if (sdt > 0) stepBoard(sdt);
       for (const e of expert.events.splice(0)) { caption(e.text, e.kind); recorder.event(boardT, e.text, e.kind); }
@@ -505,19 +575,36 @@ async function main() {
     const viewT = replay ? replay.t : boardT;
     if (sdt > 0) { spray.spawnFrom(client.f, sdt); spray.update(sdt, (x, z, o) => client.sample(x, z, o)); }
     // show the water at the board's clock: blend the last two solver frames
-    const span = Math.max(1e-4, fieldsT1 - fieldsT0), tShow = Math.min(fieldsT1, Math.max(fieldsT0, viewT - curDt));
+    const span = Math.max(1e-4, fieldsT1 - fieldsT0), tShow = Math.min(fieldsT1, Math.max(fieldsT0, viewT));
     uniforms.uLerp.value = (tShow - fieldsT0) / span; uniforms.uTime.value = tShow;
-    surfer.update(vb, sdt);
-    ski.update(vk, vb, surfer);
+    // The physics floats the board and ski on the newest solver frame; the water is drawn blended
+    // between frames and shifted sideways by the chop. Draw them on the water as it's drawn.
+    const lerpNow = uniforms.uLerp.value;
+    const drawDy = (x, z) => { const d = water.drawnHeight(x, z, lerpNow) - client.sample(x, z, tmpS).eta; return Number.isFinite(d) ? Math.max(-1.2, Math.min(1.2, d)) : 0; };
+    const fx = vb.state === 'wiped' && vb.wipe ? vb.wipe.rider : vb.pos;
+    // A planing board rides with just its tail in the water, fins under. The physics, on its 3 m
+    // water grid, lets the tail skim a few cm high; seat it (but not when he's really in the air).
+    let seat = 0;
+    if ((vb.state === 'standing' || vb.state === 'popping') && !vb.attach && !vb.carried) {
+      const f = vb.forward(), u = vb.up ? vb.up() : new THREE.Vector3(0, 1, 0), c = vb.comLocal || new THREE.Vector3(0, 0.1, 0);
+      const tx = vb.pos.x + (-0.9 - c.x) * f.x - c.y * u.x, ty = vb.pos.y + (-0.9 - c.x) * f.y - c.y * u.y, tz = vb.pos.z + (-0.9 - c.x) * f.z - c.y * u.z;
+      const tailDep = client.sample(tx, tz, tmpS).eta - ty;
+      if (tailDep > -0.2) seat = Math.min(0.16, Math.max(0, 0.05 - tailDep));
+    }
+    seatDy += (seat - seatDy) * Math.min(1, dt * 10);
+    surfer.update(vb, sdt, drawDy(fx.x, fx.z) - seatDy);
+    ski.update(vk, vb, surfer, drawDy(vk.x, vk.z), (x, z) => water.drawnHeight(x, z, lerpNow));
     if (sdt > 0) {
       const smp = (x, z, o) => client.sample(x, z, o);
       const b = vb, k = vk;
       const f = b.forward(), planing = (b.state === 'standing' || b.state === 'popping') && b.info.wet && !b.carried;
-      const hAt = (x, z) => water.heightAt(x, z, uniforms.uLerp.value);
+      const hAt = (x, z) => water.drawnHeight(x, z, lerpNow);
       const tx = b.pos.x - f.x * 0.9, tz = b.pos.z - f.z * 0.9;
-      boardWake.update(sdt, planing, tx, tz, b.speed(), smp, hAt);
+      boardWake.update(sdt, planing, tx, tz, b.speed(), smp, hAt, f.x, f.z);
       // and stir the solver's foam field, so the line shows from the cliff and drifts with the water
-      if (planing && b.speed() > 5) client.addFoam(tx, tz, Math.min(0.9, sdt * 4 * b.speed() / 12));
+      // (lightly: on the 3 m solver grid foam can't be narrower than a cell, so it's only a faint
+      // trace there; the crisp lines are the wake ribbon above)
+      if (planing && b.speed() > 5) client.addFoam(tx, tz, Math.min(0.12, sdt * 0.8 * b.speed() / 12));
       // rail spray + churned bubbles off the tail; a fan of spray when he leans on a turn
       if (planing && b.speed() > 6 && spray.rate > 0) {
         const r = b.right(), sp = b.speed(), lean = Math.abs(b.lean || 0), n = Math.min(14, Math.floor(sdt * (40 + 140 * lean) * sp / 10));
@@ -530,8 +617,8 @@ async function main() {
         }
       }
       const st = k.point(1.7);
-      skiWake.update(sdt, true, st.x, st.z, k.v, smp, hAt);
-      if (k.v > 5) client.addFoam(st.x, st.z, Math.min(0.9, sdt * 6 * k.v / 15));
+      { const kf = k.fwd(); skiWake.update(sdt, true, st.x, st.z, k.v, smp, hAt, kf.x, kf.z); }
+      if (k.v > 5) client.addFoam(st.x, st.z, Math.min(0.2, sdt * 1.5 * k.v / 15));
       if (k.v > 8 && spray.rate > 0) { // rooster tail off the jet
         const f2 = k.fwd(), n = Math.min(10, Math.floor(sdt * 9 * k.v));
         for (let i = 0; i < n; i++) spray.emit(st.x, hAt(st.x, st.z) + 0.2, st.z, -f2.x * k.v * 0.25 + (Math.random() - 0.5) * 2, 2.5 + Math.random() * 3, -f2.z * k.v * 0.25 + (Math.random() - 0.5) * 2, 0.6 + Math.random() * 0.6, 0.25 + Math.random() * 0.3, 0);

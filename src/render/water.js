@@ -68,9 +68,9 @@ export class SimWater {
   constructor(depth, uniforms) {
     const { NX, NZ } = DOMAIN, N = NX * NZ;
     const g = new THREE.BufferGeometry();
-    this.pos = new Float32Array(N * 3); this.nrm = new Float32Array(N * 3); this.prevY = new Float32Array(N);
+    this.pos = new Float32Array(N * 3); this.nrm = new Float32Array(N * 3); this.prevY = new Float32Array(N); this.prev = new Float32Array(N * 3);
     this.foam = new Float32Array(N); this.curl = new Float32Array(N);
-    for (let j = 0; j < NZ; j++) for (let i = 0; i < NX; i++) { const k = i + j * NX; this.pos[k * 3] = cellX(i); this.pos[k * 3 + 2] = cellZ(j); this.nrm[k * 3 + 1] = 1; }
+    for (let j = 0; j < NZ; j++) for (let i = 0; i < NX; i++) { const k = i + j * NX; this.pos[k * 3] = cellX(i); this.pos[k * 3 + 2] = cellZ(j); this.prev[k * 3] = cellX(i); this.prev[k * 3 + 2] = cellZ(j); this.nrm[k * 3 + 1] = 1; }
     const idx = new Uint32Array((NX - 1) * (NZ - 1) * 6); let p = 0;
     for (let j = 0; j < NZ - 1; j++) for (let i = 0; i < NX - 1; i++) {
       const a = i + j * NX, b = a + 1, c = a + NX, d = c + 1;
@@ -92,19 +92,19 @@ export class SimWater {
     }
     g.setAttribute('aEdge', new THREE.BufferAttribute(this.edge, 1));
     // previous solver frame's height: the shader blends prev -> current between solver steps
-    g.setAttribute('aPrevY', dyn(this.prevY, 1));
+    g.setAttribute('aPrev', dyn(this.prev, 3)); // whole vertex (height and chop), so both blend
     g.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0, 0), Math.hypot(DOMAIN.W, DOMAIN.LZ));
     this.geometry = g;
     this.material = new THREE.ShaderMaterial({
       uniforms,
       vertexShader: /* glsl */ `
-        attribute float aFoam; attribute float aCurl; attribute float aDepth; attribute float aEdge; attribute float aPrevY;
+        attribute float aFoam; attribute float aCurl; attribute float aDepth; attribute float aEdge; attribute vec3 aPrev;
         uniform float uLerp;
         varying vec3 vWorld; varying vec3 vNormal; varying float vFoam; varying float vCurl; varying float vDepth;
         ${FAR_GLSL}
         ${NOISE_GLSL}
         void main() {
-          vec3 p = position; p.y = mix(aPrevY, position.y, uLerp); vec3 nn = normal; float fo = aFoam, cu = aCurl;
+          vec3 p = mix(aPrev, position, uLerp); vec3 nn = normal; float fo = aFoam, cu = aCurl;
           if (aEdge < 1.0) {
             vec3 F = farWave(p);
             p.y = mix(F.x, p.y, aEdge);
@@ -136,6 +136,23 @@ export class SimWater {
     return (h(k) * (1 - ti) + h(k + 1) * ti) * (1 - tj) + (h(k + NX) * (1 - ti) + h(k + NX + 1) * ti) * tj;
   }
 
+  // height of the surface as drawn at a point: the mesh is shifted sideways by the chop, so find
+  // the grid point that lands at (x, z) first (a couple of fixed-point steps), then blend
+  drawnHeight(x, z, lerp = 1) {
+    const { NX, NZ, DX, W, LZ } = DOMAIN, p = this.pos, q = this.prev;
+    let sx = x, sz = z;
+    for (let it = 0; it < 3; it++) {
+      const fi = Math.min(NX - 1.001, Math.max(0, (sx + W / 2) / DX - 0.5)), fj = Math.min(NZ - 1.001, Math.max(0, (sz + LZ / 2) / DX - 0.5));
+      const i = fi | 0, j = fj | 0, ti = fi - i, tj = fj - j, k = i + j * NX;
+      const at = (kk, o) => q[kk * 3 + o] + (p[kk * 3 + o] - q[kk * 3 + o]) * lerp;
+      const bl = (o) => (at(k, o) * (1 - ti) + at(k + 1, o) * ti) * (1 - tj) + (at(k + NX, o) * (1 - ti) + at(k + NX + 1, o) * ti) * tj;
+      const gx = bl(0), gz = bl(2), cx = (i + ti + 0.5) * DX - W / 2, cz = (j + tj + 0.5) * DX - LZ / 2;
+      if (it === 2) return bl(1);
+      sx = x - (gx - cx); sz = z - (gz - cz);
+    }
+    void NZ;
+  }
+
   update(f) {
     const { NX, NZ } = DOMAIN, N = NX * NZ, pos = this.pos, nrm = this.nrm;
     const { eta, dispX, dispZ, nrmX, nrmY, nrmZ } = f;
@@ -144,14 +161,14 @@ export class SimWater {
       for (let i = 0; i < NX; i++) {
         const k = i + j * NX, k3 = k * 3;
         const we = this.edge[k]; // rim blends to the analytic swell in the shader; no horizontal chop there
-        this.prevY[k] = pos[k3 + 1];
+        this.prevY[k] = pos[k3 + 1]; this.prev[k3] = pos[k3]; this.prev[k3 + 1] = pos[k3 + 1]; this.prev[k3 + 2] = pos[k3 + 2];
         pos[k3] = cellX(i) + dispX[k] * we; pos[k3 + 1] = eta[k]; pos[k3 + 2] = z + dispZ[k] * we;
         nrm[k3] = nrmX[k]; nrm[k3 + 1] = nrmY[k]; nrm[k3 + 2] = nrmZ[k];
       }
     }
     this.foam.set(f.foam.subarray(0, N)); this.curl.set(f.curl.subarray(0, N));
     const a = this.geometry.attributes;
-    a.position.needsUpdate = a.normal.needsUpdate = a.aFoam.needsUpdate = a.aCurl.needsUpdate = a.aPrevY.needsUpdate = true;
+    a.position.needsUpdate = a.normal.needsUpdate = a.aFoam.needsUpdate = a.aCurl.needsUpdate = a.aPrev.needsUpdate = true;
   }
 }
 

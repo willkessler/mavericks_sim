@@ -1,7 +1,7 @@
-// Camera director. "auto" cuts between real-world vantage points the way a surf film
-// would: over the shoulder in the lineup (watching sets come), the tow-in from the
-// ski's side, the water photographer on the shoulder for the ride, the channel boat and
-// the Pillar Point cliff for wipeouts. Manual modes are always available.
+// Camera director. "auto" holds a steady shot that keeps the surfer in frame: over the shoulder
+// in the lineup while he waits for a set, then a drone flying in front of the wave from the
+// tow-in through the ride and the pickup. The other vantage points (tow ski, water photographer,
+// channel boat, Pillar Point bluff...) are manual modes.
 import * as THREE from 'three';
 import { REEF } from '../sim/bathymetry.js';
 
@@ -56,18 +56,15 @@ export class Director {
 
   setMode(m) { this.mode = m; this.shotT = 0; this._cut = m !== 'free'; }
 
-  // which shot the director wants for this moment
+  // which shot the director wants for this moment. One steady shot that always keeps him in
+  // frame: the lineup view while he waits for a set, then the drone in front of the wave from
+  // the tow-in to the pickup. (Replays stay on the drone the whole way.)
   pick(board, expert) {
+    if (this.replay) return 'front';
     const ph = expert ? expert.phase : null;
-    if (board.state === 'wiped') return board.wipe && board.wipe.surfaced ? 'channel' : (this.ridePick % 2 ? 'cliff' : 'channel');
-    if (board.carried) return 'drone';
-    if (!expert || !expert.enabled) return board.state === 'standing' ? 'chase' : 'lineup';
-    if (ph === 'wait') return 'lineup';
-    if (ph === 'towIn' || ph === 'turn' || ph === 'paddleIn') return expert.phaseT > 4 || ph !== 'towIn' ? 'front' : 'towside';
-    if (ph === 'drop' || ph === 'bottomTurn') return 'front';
-    if (ph === 'trim') return ['front', 'cliff', 'photographer', 'chase', 'channel'][this.ridePick % 5];
-    if (ph === 'exit') return 'channel';
-    return 'drone';
+    if (!expert || !expert.enabled) return board.state === 'standing' || board.state === 'wiped' ? 'front' : 'lineup';
+    if (ph === 'wait' && board.state !== 'wiped') return 'lineup';
+    return 'front';
   }
 
   update(dt, board, expert, keys) {
@@ -76,8 +73,7 @@ export class Director {
     if (this.mode === 'auto') {
       const want = this.pick(board, expert);
       // cut on change, and vary the ride angle every few seconds
-      if (want !== this.shot) { if (['photographer', 'chase', 'front'].includes(this.shot) && expert && expert.phase === 'trim') this.ridePick++; this.shot = want; this.shotT = 0; this._cut = true; }
-      if (['photographer', 'chase', 'front', 'channel', 'cliff'].includes(want) && expert && expert.phase === 'trim' && this.shotT > 6) { this.ridePick++; this.shot = this.pick(board, expert); this.shotT = 0; this._cut = true; }
+      if (want !== this.shot) { this.shot = want; this.shotT = 0; this._cut = true; }
       shot = this.shot;
     }
     this.shotT += dt;

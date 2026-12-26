@@ -79,13 +79,14 @@ export class SimClient {
     }
   }
 
-  request(n, dt) {
-    if (this.mode === 'main') return this._stepSync(n, dt);
+  // keep: also store a replay keyframe after these steps (scrubbing)
+  request(n, dt, keep = false) {
+    if (this.mode === 'main') { const r = this._stepSync(n, dt); if (keep) this.core.keep(); return r; }
     if (this.pending) return false;
     this.pending = true; this._lastN = n; this._lastDt = dt;
     const buf = this.spare; this.spare = null;
     const foam = this.foamQ && this.foamQ.length ? this.foamQ.splice(0) : null;
-    this.worker.postMessage({ type: 'step', n, dt, buf, foam }, [buf]);
+    this.worker.postMessage({ type: 'step', n, dt, buf, foam, keep }, [buf]);
     return true;
   }
 
@@ -114,10 +115,14 @@ export class SimClient {
   // with the state, so the main-thread depth follows whatever the solver now has.
   replay(snap) { return this._swap({ type: 'replay', snap }, snap.tide); }
   live(tide) { return this._swap({ type: 'live' }, tide); }
+  // scrubbing a replay: jump the solver back to its keyframe at or before kt
+  seek(kt) { return this._swap({ type: 'seek', kt }, this.tide); }
   _swap(msg, tide) {
     if (this.pending) return false;
     if (this.mode === 'main') {
-      if (msg.type === 'replay') { if (!this.core.live) this.core.saveLive(); this.core.restore(msg.snap); } else this.core.restoreLive();
+      if (msg.type === 'replay') { if (!this.core.live) this.core.saveLive(); this.core.restore(msg.snap); this.core.keys = [msg.snap]; }
+      else if (msg.type === 'seek') this.core.seekKey(msg.kt);
+      else { this.core.restoreLive(); this.core.keys = []; }
       this.swellInfo = serializeComps(this.core.swell); this.onSwell && this.onSwell(this.swellInfo);
       this._depthTo(tide); this.core.write(this.cur); this.f = viewsOf(this.cur, this.N); this.f.d = this.depth; this.t = this.core.sim.t;
       this.onFields && this.onFields(0, 0);

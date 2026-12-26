@@ -88,8 +88,10 @@ export class SurferModel {
     mesh.scale.set(1, Math.max(0.01, len), 1); // the rounded ends overlap the joints, like flesh over a joint
   }
 
-  update(board, dt) {
+  // dy: vertical shift from the physics' water to the water as drawn (see main.js)
+  update(board, dt, dy = 0) {
     this.t += dt;
+    this.root.position.y = dy; this.leash.position.y = dy;
     const P = this.parts, body = board.body;
     // place board: physics pos is the board+rider COM; board origin = pos - R*com
     const com = board.comLocal || new V3(0, 0.1, 0);
