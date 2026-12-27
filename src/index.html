@@ -26,6 +26,10 @@
   #hits.closed #hitList { display: none; }
   #hits.closed .tog { transform: rotate(-90deg); }
   #hitsN { opacity: .6; font-weight: 400; }
+  #hitSort { margin-left: auto; font: inherit; font-size: 10px; letter-spacing: .04em; text-transform: none; font-weight: 600; color: #e8f6ff; background: rgba(255,255,255,.12); border: 0; border-radius: 6px; padding: 1px 4px; cursor: pointer; }
+  #hitSort option { color: #000; }
+  #hits .hd .tog { margin-left: 0; }
+  #pausedTag { position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); font-size: 13px; font-weight: 800; letter-spacing: .3em; padding: 8px 16px 8px 20px; border-radius: 14px; background: rgba(6, 16, 24, .55); color: #fff; pointer-events: none; z-index: 3; }
   #hits.flash { box-shadow: 0 0 0 2px #ffd36b, 0 0 18px rgba(255, 211, 107, .6); }
   .hit { display: flex; gap: 8px; align-items: center; padding: 5px 4px; border-radius: 6px; cursor: pointer; margin-top: 3px; }
   .hit:hover { background: rgba(255,255,255,.1); }
@@ -75,7 +79,7 @@
   <div class="shot" id="shot"></div>
 </div>
 <div id="captions"></div>
-<div id="hits" class="panel"><div id="hitsHd" class="hd">★ Greatest hits <span id="hitsN"></span><span class="tog">▾</span></div><div id="hitList"></div></div>
+<div id="hits" class="panel"><div id="hitsHd" class="hd">★ Greatest hits <span id="hitsN"></span><select id="hitSort" title="sort the hits"><option value="best">best</option><option value="recent">most recent</option><option value="long">longest</option></select><span class="tog">▾</span></div><div id="hitList"></div></div>
 <div id="replay" style="display:none"><span class="tag">▶ REPLAY</span> <span id="replayTxt"></span> <span id="replayX" title="Esc">✕ back to live</span>
   <div id="rpCtl"><span class="rb" id="rpRestart" title="from the start">⏮</span><span class="rb" id="rpBack" title="back 5 s (←)">−5s</span><span class="rb" id="rpPlay" title="play / pause (Space)">❚❚</span><span class="rb" id="rpFwd" title="ahead 5 s (→)">+5s</span><input id="rpBar" type="range" min="0" max="1000" value="0" title="drag to scrub"><span id="rpTime"></span></div></div>
 <div id="inst" class="panel" style="display:none">
@@ -92,9 +96,10 @@
   <div><b>W A S D</b> paddle · steer (rail) · lean back</div>
   <div><b>Space</b> pop up &nbsp; <b>Shift</b> duck dive &nbsp; <b>E</b> pump &nbsp; <b>T</b> tow</div>
   <div><b>− / +</b> slow down / speed up time (up to ×3) &nbsp; <b>Esc</b> leave a replay &nbsp; in a replay: <b>Space</b> pause, <b>← / →</b> 5 s back / ahead, drag the bar to scrub</div>
-  <div><b>I</b> instruments &nbsp; <b>N</b> chart &nbsp; <b>X</b> reef depth &nbsp; <b>P</b> pause &nbsp; <b>G</b> conditions</div>
+  <div><b>I</b> instruments &nbsp; <b>N</b> chart &nbsp; <b>X</b> reef depth &nbsp; <b>P</b> pause / resume &nbsp; <b>F</b> full screen (Esc leaves it) &nbsp; <b>G</b> conditions</div>
 </div>
 <div id="stats"></div>
+<div id="pausedTag" style="display:none">PAUSED · P TO RESUME</div>
 <div id="start"><div class="card">
   <h1>Mavericks</h1>
   <p>A physical simulation of the break off Pillar Point. The reef is NOAA's surveyed seafloor. The swell comes from a spectrum of long-period components, so no two sets are alike, and the waves are solved with Boussinesq shallow-water physics as they stand up on the rock.</p>

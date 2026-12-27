@@ -266,14 +266,19 @@ export class Board {
     // tow-in: the ski pulls him by the rope from its stern (the load goes through his hands)
     const towF = new V3();
     this.ropeTaut = false;
-    if (this.ropeDropped && this.state !== 'standing') this.ropeDropped = false;
+    if (this.ropeDropped && this.state !== 'standing') this.ropeDropped = this.ropeOvertook = false;
     if (inp.tow && !this.ropeDropped) {
       if (this.state === 'prone') { this.strapped = true; this.setState('popping', 'Towing'); } // water start on the rope
       const ski = this.ski;
       if (ski) {
         const hp = ski.point(SKI.hitchBack), dx = hp.x - this.pos.x, dz = hp.z - this.pos.z, d = Math.hypot(dx, dz) || 1;
         const ux = dx / d, uz = dz / d, stretch = d - SKI.rope;
-        if (stretch > 0) {
+        // running up on the ski (he's faster than it, the rope's gone slack): let go. Holding on
+        // means overtaking it, and then the rope pulls him backwards off the board.
+        const closing = (this.vel.x - ski.vx) * ux + (this.vel.z - ski.vz) * uz;
+        if (this.state === 'standing' && stretch < -5 && closing > 2.5 && this.vel.length() > 9) {
+          this.ropeDropped = true; this.ropeOvertook = true; this.message = 'Faster than the ski — lets go of the rope';
+        } else if (stretch > 0) {
           const vrel = (ski.vx - this.vel.x) * ux + (ski.vz - this.vel.z) * uz;
           const mag = clamp(900 * stretch + 350 * vrel, 0, 900); // what a man can hold on a handle
           F.x += ux * mag; F.z += uz * mag; towF.set(ux * mag, 0, uz * mag);
@@ -316,6 +321,7 @@ export class Board {
         if (pen > 20) this.pos[ax] = sg * (lim[ax] + 20);
       }
     }
+    if (this.ski && this._skiContact(dt)) return;
 
     // ---- state transitions ----
     if (inp.popup && this.state === 'prone') {
@@ -383,6 +389,21 @@ export class Board {
     this._wasAir = this.airT > 0 ? this.airT : (this._wasAir > 0 ? this._wasAir - dt * 10 : 0);
 
     Object.assign(this.info, { speed: spd, wet, airT: this.airT, noseDep, centerDep, brk: maxBrk, foam: maxFoam, roll });
+  }
+
+  // The ski is solid: the board can't pass through its hull. Hitting it on his feet at speed
+  // knocks him off; slower (or lying on the board) he just bumps off it.
+  _skiContact(dt) {
+    const k = this.ski, f = k.fwd(), px = this.pos.x - k.x, pz = this.pos.z - k.z;
+    const along = clamp(px * f.x + pz * f.z, -2.2, 1.3), cx = px - f.x * along, cz = pz - f.z * along; // off the hull's centreline
+    const d = Math.hypot(cx, cz), R = 1.25; // half the hull's beam plus half the board's
+    if (d >= R || Math.abs(this.pos.y - k.y) > 2.5) return false;
+    const nx = d > 1e-3 ? cx / d : -f.z, nz = d > 1e-3 ? cz / d : f.x;
+    const vn = (this.vel.x - k.vx) * nx + (this.vel.z - k.vz) * nz;
+    if (this.state === 'standing' && vn < -4) { this._wipeout('Ran into the ski'); return true; }
+    this.pos.x += nx * (R - d); this.pos.z += nz * (R - d);
+    if (vn < 0) { this.vel.x -= nx * vn * 1.3; this.vel.z -= nz * vn * 1.3; }
+    void dt; return false;
   }
 
   _wipeout(reason) {

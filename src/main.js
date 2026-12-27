@@ -57,8 +57,8 @@ async function main() {
   const surfer = new SurferModel(); surfer.addTo(scene);
   const ski = new JetSki(); ski.addTo(scene);
   const spray = new Spray(); scene.add(spray.points);
-  const boardWake = new Wake({ angle: 8, arm: 0.12, centre: 0.28, maxOff: 4, life: 12, spacing: 0.5 });
-  const skiWake = new Wake({ angle: 16, arm: 0.22, centre: 0.6, maxOff: 9, life: 9, spacing: 1, strength: 0.75 });
+  const boardWake = new Wake({ angle: 8, arm: 0.12, centre: 0.28, maxOff: 4, life: 6, spacing: 0.5, strength: 0.8 });
+  const skiWake = new Wake({ angle: 16, arm: 0.22, centre: 0.6, maxOff: 9, life: 6, spacing: 1, strength: 0.6 });
   scene.add(boardWake.mesh, skiWake.mesh);
   const minimap = new Minimap($('map'), client.depth0);
 
@@ -176,7 +176,7 @@ async function main() {
     $('who').textContent = (on ? 'Expert riding' : 'You are riding') + dayTag;
   }
   window.addEventListener('keydown', (e) => {
-    if (e.target && e.target.tagName === 'INPUT') return;
+    if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT')) return;
     if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) e.preventDefault();
     if (!state.started) start();
     if (replay && (e.code === 'Space' || e.code === 'KeyP')) { if (!e.repeat) toggleReplayPause(); return; }
@@ -188,7 +188,8 @@ async function main() {
     if (e.code === 'KeyR') { board.respawn(L.x, L.z, 0); expert.setPhase('wait'); }
     if (e.code === 'KeyC') setCam(CAM_MODES[(CAM_MODES.indexOf(director.mode) + 1) % CAM_MODES.length]);
     if (e.code.startsWith('Digit')) { const i = +e.code.slice(5); if (CAM_MODES[i]) setCam(CAM_MODES[i]); if (i === 0) setCam('auto'); }
-    if (e.code === 'KeyP') state.paused = !state.paused;
+    if (e.code === 'KeyP') setPaused(!state.paused);
+    if (e.code === 'KeyF') toggleFullscreen();
     if (e.code === 'Escape' && replay) stopReplay();
     if (e.code === 'Equal' || e.code === 'Minus' || e.code === 'NumpadAdd' || e.code === 'NumpadSubtract') {
       const steps = [0.25, 0.5, 1, 1.5, 2, 3], up = e.code === 'Equal' || e.code === 'NumpadAdd';
@@ -206,6 +207,15 @@ async function main() {
   window.addEventListener('keyup', (e) => keys.delete(e.code));
   window.addEventListener('blur', () => keys.clear());
   $('start').addEventListener('click', () => start());
+  // P freezes the whole live session (water, surfer, ski, spray); the cameras can still be flown
+  function setPaused(on) { state.paused = on; showPaused(); }
+  function showPaused() { $('pausedTag').style.display = state.paused && !replay ? '' : 'none'; }
+  // F: full screen (Esc, or F again, leaves it)
+  function toggleFullscreen() {
+    const d = document, el = d.documentElement;
+    if (d.fullscreenElement || d.webkitFullscreenElement) (d.exitFullscreen || d.webkitExitFullscreen).call(d);
+    else { const req = el.requestFullscreen || el.webkitRequestFullscreen; if (req) Promise.resolve(req.call(el, { navigationUI: 'hide' })).catch(() => caption('Full screen isn\'t available here', 'warn')); }
+  }
   function start() { state.started = true; $('start').style.display = 'none'; }
 
   // ---------- cameras ----------
@@ -348,6 +358,7 @@ async function main() {
   }
   function queueHit(meta, t0, wiped) {
     meta.when = fmtWhen(clk.ms + (t0 - clk.t) * 1000, client.tide); meta.clock = clk.ms + (t0 - clk.t) * 1000;
+    meta.savedAt = Date.now(); // real time, for sorting by most recent
     pendingHits.push({ meta, t0, tEnd: boardT + (wiped ? 7 : 3) });
   }
   function finishHit(p) {
@@ -374,7 +385,10 @@ async function main() {
 
   function renderHits() {
     const list = $('hitList'); list.innerHTML = '';
-    const sorted = hits.slice().sort((a, b) => scoreRide(b.meta) - scoreRide(a.meta)); // best first (re-scored, so older saves sort the same way)
+    // best first (re-scored, so older saves sort the same way), newest first, or longest first
+    const when = (h) => h.meta.bundled ? -1 : (h.meta.savedAt ?? h.meta.clock ?? 0);
+    const by = { best: (a, b) => scoreRide(b.meta) - scoreRide(a.meta), recent: (a, b) => when(b) - when(a) || scoreRide(b.meta) - scoreRide(a.meta), long: (a, b) => b.meta.dur - a.meta.dur }[hitSort] || ((a, b) => scoreRide(b.meta) - scoreRide(a.meta));
+    const sorted = hits.slice().sort(by);
     $('hitsN').textContent = sorted.length ? `${sorted.length}` : '';
     for (const h of sorted) {
       const m = h.meta, row = document.createElement('div');
@@ -385,7 +399,10 @@ async function main() {
     }
     if (!sorted.length) list.innerHTML = '<div class="l2" style="padding:4px 2px">Good rides land here as they happen.</div>';
   }
-  $('hitsHd').addEventListener('click', () => $('hits').classList.toggle('closed'));
+  $('hitsHd').addEventListener('click', (e) => { if (e.target.id !== 'hitSort') $('hits').classList.toggle('closed'); });
+  let hitSort = 'best'; try { hitSort = localStorage.getItem('mavericks-hitSort') || 'best'; } catch (err) { void err; }
+  $('hitSort').value = hitSort; if ($('hitSort').value !== hitSort) $('hitSort').value = hitSort = 'best';
+  $('hitSort').addEventListener('change', () => { hitSort = $('hitSort').value; try { localStorage.setItem('mavericks-hitSort', hitSort); } catch (err) { void err; } $('hitSort').blur(); renderHits(); });
 
   const pipe = async (bytes, T) => new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new T('deflate'))).arrayBuffer());
   const inflate = (b64) => pipe(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)), DecompressionStream);
@@ -434,7 +451,7 @@ async function main() {
     const m = h.meta;
     $('replay').style.display = ''; $('replayTxt').textContent = `${m.faceFt} ft ${m.dir} · ${m.tow ? 'tow-in' : 'paddle-in'} · ${Math.round(m.dur)} s · top speed ${m.mph} mph${m.when ? ' · ' + m.when : ''}`;
     director.replay = true; director.setMode('auto'); guiState.camera = 'auto'; gui.controllersRecursive().forEach((c) => c.updateDisplay());
-    renderHits(); return true;
+    renderHits(); showPaused(); return true;
   }
   // ---- scrubbing ----
   // Jumping back restores the solver's nearest keyframe (one every second of the replay) and
@@ -480,7 +497,7 @@ async function main() {
     swapped = true; replay = null; stopReq = false; director.replay = false; director._cut = true;
     boardWake.reset(); skiWake.reset();
     for (const c of caps) c.el.remove(); caps.length = 0;
-    $('replay').style.display = 'none'; caption('Back to the live session', 'info');
+    $('replay').style.display = 'none'; caption('Back to the live session', 'info'); showPaused();
     renderHits(); return true;
   }
   $('replayX').addEventListener('click', () => stopReplay());
@@ -573,6 +590,14 @@ async function main() {
     } else {
       if (sdt > 0) stepBoard(sdt);
       for (const e of expert.events.splice(0)) { caption(e.text, e.kind); recorder.event(boardT, e.text, e.kind); }
+      // spit: the air the collapsing curl traps blows a burst of spray out along the wave
+      if (expert.spit) {
+        const p = expert.spit; expert.spit = null;
+        if (spray.rate > 0) for (let i = 0; i < 160; i++) {
+          const a = Math.random(), sp = 10 + 14 * a, y0 = client.sample(p.x, p.z, tmpS).eta + 0.5 + Math.random() * 2.5;
+          spray.emit(p.x + (Math.random() - 0.5) * 4, y0, p.z + (Math.random() - 0.5) * 4, p.ux * sp + (Math.random() - 0.5) * 3, 1 + Math.random() * 4, p.uz * sp + (Math.random() - 0.5) * 3, 0.8 + Math.random() * 1.2, 0.3 + Math.random() * 0.5, 0);
+        }
+      }
       if (!swapped) watchRides();
     }
     tick();

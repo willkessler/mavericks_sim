@@ -365,7 +365,9 @@ export class Expert {
 
   _towIn(x, z) {
     const b = this.b, inp = b.input, ff = this.faceFrame(x, z), m = this.mem;
-    if (b.ropeDropped) { this.stats.missed++; this._abortTow(); return; } // he let go to stay on his feet
+    // he let go to stay on his feet: if it was because he was out-running the ski on the face,
+    // the wave has him — ride it; otherwise it's a blown tow
+    if (b.ropeDropped && !(b.ropeOvertook && b.state === 'standing' && ff.dz < -0.3 && ff.H > 2.5)) { this.stats.missed++; this._abortTow(); return; }
     const hs = Math.hypot(b.vel.x, b.vel.z), w = this.waveDir, perp = { x: -w.z, z: w.x }; // perp points to +x-ish (shoulder)
     if (perp.x < 0) { perp.x = -perp.x; perp.z = -perp.z; }
     const c = this._crestSpeed(x, z);
@@ -410,6 +412,12 @@ export class Expert {
         // rope swinging off his line: the driver eases off to unload it while he re-aims; only if it
         // stays bad does he let go
         if (b.ropeTaut && cosA < 0.35) this.towCmd.v *= 0.75;
+        // ...but once the wave has them, never slower than he's coming up behind it: a slack rope
+        // on the face means he's catching the ski, and a driver who brakes then runs him over his
+        // own rope (before that, easing off to let the wave catch them is the plan)
+        const kf = k.fwd(), hisV = b.vel.x * kf.x + b.vel.z * kf.z, hd = Math.hypot(hp.x - x, hp.z - z) || 1;
+        const closingK = ((b.vel.x - k.vx) * (hp.x - x) + (b.vel.z - k.vz) * (hp.z - z)) / hd;
+        if (onIt && hd < SKI.rope - 2 && closingK > 1 && hisV > 8) this.towCmd.v = Math.max(this.towCmd.v, Math.min(21, hisV + 1.5));
         this.badRopeT = this.phaseT > 2 && b.ropeTaut && cosA < 0.0 ? (this.badRopeT || 0) + (this._dt || 1 / 60) : 0;
         if (this.badRopeT > 1.5) { this.badRopeT = 0; this.say('Rope angle goes bad — he drops the handle', 'warn'); this.stats.missed++; this._abortTow(); return; }
         this.steerTo(Math.atan2(hp.x - x, hp.z - z), 2.2);
@@ -423,6 +431,15 @@ export class Expert {
       const high = ff.frac > 0.4 && ff.frac < 0.95, steep = ff.slope > Math.max(m.release, 0.28);
       // the wave has him (rope gone slack, he's out-running the ski on the face): let go now
       const surfing = front && ff.slope > 0.25 && !b.ropeTaut && hs > 12 && ff.frac > 0.25 && this.phaseT > 2;
+      // he's running up on the ski (faster than it, the rope going slack): let go now, whatever
+      // the spot — hold on and he overtakes it and the rope yanks him backwards off the board
+      let overtaking = b.ropeDropped; // (his reflex already let go)
+      if (this.ski) {
+        const k = this.ski, hp = k.point(SKI.hitchBack), dx = hp.x - x, dz = hp.z - z, d = Math.hypot(dx, dz) || 1;
+        const closing = ((b.vel.x - k.vx) * dx + (b.vel.z - k.vz) * dz) / d;
+        overtaking = overtaking || (b.state === 'standing' && d < SKI.rope - 3 && closing > 1.5 && hs > 10 && this.phaseT > 2);
+      }
+      if (overtaking && !(front && ff.H > 2.5 && ff.frac > 0.1)) { this.say('Running up on the ski off the wave — drops the rope', 'warn'); this.stats.missed++; this._abortTow(); return; }
       const downish = (b.vel.x * ff.dx + b.vel.z * ff.dz) / Math.max(1, hs) > 0.3; // already angled down the face
       void onMark; void bigSteep; void high; void steep;
       // how close is the face above him to folding? (the solver breaks at slope ~0.45 or crest ~0.5–0.68× depth)
@@ -433,14 +450,15 @@ export class Expert {
       const sweet = front && ripe > 0.75 && ff.frac > 0.4 && ff.frac < 0.9 && hs > c + 1 && downish;
       // late: it's starting to go — get off the rope now or lose it
       const late = front && (ripe > 0.95 || brkNear > 0.15) && ff.frac > 0.25 && hs > 10;
-      if (((sweet || late) && this.phaseT > 1.5) || surfing) {
+      if (((sweet || late) && this.phaseT > 1.5) || surfing || overtaking) {
         inp.tow = false; if (this.ski) this.setSki('clear');
         const ang = Math.acos(clamp((b.vel.x * ff.dx + b.vel.z * ff.dz) / Math.max(1, hs), -1, 1));
         this.ride = { t0: this.t, h: ff.H, x0: x, maxSpd: 0, tow: true, depth: m.depth, dir: this.towDir, A: clamp(ang, 10 * DEG, 70 * DEG) };
-        this.say(`Lets go ${Math.round(m.depth)} m off the peak at ${Math.round(hs * 2.237)} mph${late && !sweet ? ' — late, it\'s starting to pitch' : ''}`, 'ride');
+        this.say(overtaking && !sweet && !late && !surfing ? `He's faster than the ski — lets go at ${Math.round(hs * 2.237)} mph` : `Lets go ${Math.round(m.depth)} m off the peak at ${Math.round(hs * 2.237)} mph${late && !sweet ? ' — late, it\'s starting to pitch' : ''}`, 'ride');
         this.setPhase('drop'); return;
       }
-    } else { this.steerTo((180 - 15) * DEG, 1.4); inp.tow = true; this.towCmd = { h: (180 - 15) * DEG, v: 8 }; }
+    } else if (b.ropeDropped) { this.stats.missed++; this._abortTow(); return; }
+    else { this.steerTo((180 - 15) * DEG, 1.4); inp.tow = true; this.towCmd = { h: (180 - 15) * DEG, v: 8 }; }
     // the crest went past and he's on its back: the wave outran the ski — back to station
     const cq = this.crestOffset(x, z).q; // crest seaward (+) or already inshore of him (-)
     if (cq > 0 && cq < 40) this._metCrest = true;
@@ -526,49 +544,91 @@ export class Expert {
       A = 56 * DEG; rate = 28;
       if (this.phaseT > 0.6 && ((r.A ?? 0) > 50 * DEG || this.phaseT > 2.2)) this.setPhase('trim');
     } else if (this.phase === 'trim') {
-      // Carve, don't cruise. Big-wave riders stay in the steep lower half of the face with the
-      // wave standing up behind them: a long drawn line up the face for speed, then back down
-      // it before they stall, again and again. When they're out ahead of the curl they let it
-      // catch up by angling down the face (less run along the wave), not by climbing up onto
-      // the shoulder, where the face goes soft and the wave lets go of them. If it slows down
-      // they pump. Turns are drawn out (40 mph), so he reads his line a moment ahead.
+      // Carve, don't cruise. A big-wave line is a long sine wave up and down the face: a drawn
+      // turn up the face along the wave (the wave lifts him, he trades speed for height), then
+      // back down it before he stalls or the lip gets him, again and again, staying in the
+      // steep part with the wave standing up behind him. If he gets out too far in front of
+      // the curl (or the tall part of the wave) he doesn't run off down the face into the flats,
+      // where the wave backs off: he cuts back toward it, rebounds and goes again. He pumps
+      // through soft bits. Turns are drawn out (40 mph), so he reads his line a moment ahead.
       const dt = this._dt || 1 / 60;
-      const chasing = behind < 14, ahead_ = behind > 30;
-      let lo = 0.24, hi = 0.5, Aup = 76, Adown = 42;
-      if (chasing) { lo = 0.2; hi = 0.42; Aup = 70; Adown = 48; }     // section on his heels: low and fast
-      else if (ahead_) { lo = 0.22; hi = 0.46; Aup = 70; Adown = 34; } // way out front: hold back down the face
+      const chasing = behind < 12;
+      // the pocket: where it's breaking, or with nothing breaking, the taller part of the wave
+      const Hback = this._faceH(x - dir * ff.ax * 35, z - dir * ff.az * 35, ff);
+      const farAhead = (behind > 36 && behind < 99) || (behind >= 99 && Hback > ff.H + 2.5 && Hback > 4);
+      // The face is moving shoreward under him at about the wave's speed. Riding at A0 off the fall
+      // line, where his shoreward speed matches it (cos A0 = c / v), he holds his height on the
+      // face; steeper across (A > A0) the wave lifts him, nearer the fall line he drops down it.
+      // So "up" and "down" are angles either side of A0 (which opens out the faster he goes).
+      const cW = this._crestSpeed(x, z) * 1.08, A0 = Math.acos(clamp(cW / Math.max(1, spd), 0.25, 0.97)) / DEG;
+      r.A0 = A0;
+      // (slower than the wave, A0 bottoms out: nothing holds him but straight down the fall line)
+      const tooSlow = spd < cW * 1.03;
+      let lo = 0.22, hi = 0.5, Aup = Math.min(100, A0 + 26), Adown = tooSlow ? 0 : Math.max(0, A0 - 30);
+      if (chasing) { lo = 0.2; hi = 0.48; Aup = Math.min(95, A0 + 22); Adown = Math.max(0, A0 - 34); } // section on his heels: lower and faster, still turning
       // a wave still standing up behind him: the shoulder will steepen when it gets here — wait for it
-      const building = ff.H < 3 && this._faceH(x - dir * ff.ax * 30, z - dir * ff.az * 30, ff) > ff.H + 2;
-      if (building) { hi = 0.38; Aup = 62; Adown = 30; }
+      const building = ff.H < 3 && Hback > ff.H + 2;
+      if (building) { hi = 0.45; Aup = Math.min(95, A0 + 18); }
       r.fv = (r.fv ?? 0) + (((ff.frac - (r.fPrev ?? ff.frac)) / dt) - (r.fv ?? 0)) * Math.min(1, dt * 3); r.fPrev = ff.frac;
-      const fp = ff.frac + clamp(r.fv, -0.5, 0.5) * 1.0;
+      const fp = ff.frac + clamp(r.fv, -0.5, 0.5) * 1.1; // where he'll be by the time the turn bites
       const vNeed = Math.max(12, this._crestSpeed(x, z)), slow = spd < vNeed, soft = ff.slope < 0.13 || ff.H < 2;
-      r.carveT = (r.carveT ?? 0) + dt;
+      r.carveT = (r.carveT ?? 0) + dt; r.cutT = (r.cutT ?? 99) + dt;
+      // The pocket: the lip pitching right behind him on a steep face. Mavericks mostly feathers
+      // and crumbles rather than throwing a hollow tube, but now and then it pitches and he's
+      // riding right under it; get out ahead of the foam-ball and the air it traps blows out of
+      // the curl behind him as spit.
+      const pocket = behind <= 6 && ff.slope > 0.5 && ff.H > 5 && ff.frac > 0.25 && ff.frac < 0.82;
+      if (pocket) { r.pocketT = (r.pocketT || 0) + dt; if (r.pocketT > 0.6 && !r.pocketSaid) { r.pocketSaid = true; this.say('Deep in the pocket — the lip is pitching right over him', 'ride'); } }
+      else if (r.pocketT && behind >= 14) {
+        if (r.pocketT > 1.2) { this.say('Out ahead of the foam-ball — and the spit blows out behind him', 'ride'); this.spit = { x: x - dir * ff.ax * 9, z: z - dir * ff.az * 9, ux: dir * ff.ax, uz: dir * ff.az }; }
+        r.pocketT = 0;
+      }
       if (!r.carve) r.carve = ff.frac > hi ? 'down' : 'up';
-      if (r.carve === 'up' && r.carveT > 0.6 && (fp > hi || (slow && ff.frac > lo + 0.06))) {
-        r.carve = 'down'; r.carveT = 0; r.carves = (r.carves || 0) + 1;
-        if (r.carves === 1) this.say(ahead_ ? 'Out ahead of it — he angles back down the face and lets the curl catch up' : 'Carves off the top and back down the face', 'ride');
-        else if (r.carves === 3) this.say('Draws it out — up the face, back down, staying in the pocket', 'ride');
-      } else if (r.carve === 'down' && r.carveT > 0.8 && fp < lo && !slow) { r.carve = 'up'; r.carveT = 0; }
-      // still drifting up the face on the way down (the wave's outrunning him): straighten out more
-      if (r.carve === 'down') Adown = clamp(Adown - 70 * Math.max(0, ff.frac - lo - 0.12) - 40 * Math.max(0, r.fv), 14, Adown);
-      A = (r.carve === 'up' ? Aup : Adown) * DEG; rate = r.carve === 'down' ? 32 : 24;
-      if (r.carve === 'down' || chasing) inp.paddle = 1;
+      // the cutback: up and round toward the curl (A past 180: heading back the way he came),
+      // then the rebound — down through the fall line and back onto his line
+      if (!r.cut && farAhead && r.cutT > 5 && spd > 13 && ff.frac < 0.36 && ff.slope > 0.12 && ff.H > 3 && this.phaseT > 1.5 && !this._closeoutSaid) {
+        r.cut = 'around'; r.cutT = 0; r.cuts = (r.cuts || 0) + 1;
+        this.say(r.cuts === 1 ? 'Too far out in front — cuts back toward the curl' : 'Out ahead again — another cutback', 'ride');
+      }
+      if (r.cut === 'around') {
+        // round the top and back toward the curl, on the mirror of his line (so the face holds him)
+        const back = 360 - Math.max(20, A0 - 5);
+        A = back * DEG; rate = 95;
+        if ((r.A ?? 0) > (back - 12) * DEG) { r.cut = 'back'; r.backT = 0; }
+        else if (ff.frac > 0.68 || r.cutT > 3.5) { r.cut = 'rebound'; r.A -= 2 * Math.PI; } // running out of face: come down now
+      } else if (r.cut === 'back') {
+        // a moment heading back toward the curl, then swing round through the fall line
+        A = (360 - Math.max(15, A0 - 15)) * DEG; rate = 40; r.backT += dt;
+        if (r.backT > 0.6 || behind < 12 || ff.frac < 0.25) { r.cut = 'rebound'; r.A -= 2 * Math.PI; }
+      } else if (r.cut === 'rebound') {
+        A = Math.max(30, A0) * DEG; rate = 75;
+        if (r.A > (Math.max(30, A0) - 8) * DEG || r.cutT > 7.5) { r.cut = null; r.carve = 'down'; r.carveT = 0.5; if (r.cuts === 1) this.say('Rebounds off the foam and draws it out again', 'ride'); }
+      } else {
+        if (r.carve === 'up' && r.carveT > 0.7 && (fp > hi || (slow && ff.frac > lo + 0.08) || r.carveT > 3.5)) {
+          r.carve = 'down'; r.carveT = 0; r.carves = (r.carves || 0) + 1;
+          if (r.carves === 1) this.say('Carves off the top and back down the face', 'ride');
+          else if (r.carves === 3) this.say('Draws it out — up the face, back down, staying in the pocket', 'ride');
+        } else if (r.carve === 'down' && r.carveT > 0.7 && ((fp < lo && !slow) || r.carveT > 1.8)) { r.carve = 'up'; r.carveT = 0; }
+        // still drifting up the face on the way down (the wave's outrunning him): straighten out a bit
+        if (r.carve === 'down') Adown = clamp(Adown - 40 * Math.max(0, ff.frac - lo - 0.15) - 25 * Math.max(0, r.fv), Math.min(Adown, 5), Adown);
+        A = (r.carve === 'up' ? Aup : Adown) * DEG; rate = r.carve === 'down' ? 46 : 32;
+        if (r.carve === 'down' || chasing) inp.paddle = 1;
+        // near the lip: ease back down before the wave lets go of him
+        if (ff.frac > 0.72) { A = clamp(A0 - 14, 0, 22) * DEG; inp.paddle = 1; r.carve = 'down'; r.carveT = Math.min(r.carveT, 0.8); }
+      }
       // working the board when the face goes soft or he's lost speed
-      if ((slow || soft) && ff.frac < 0.6) {
+      if ((slow || soft) && ff.frac < 0.6 && !r.cut) {
         inp.pump = 1; r.pumpT = (r.pumpT ?? 0) + dt;
         if (r.pumpT > 1.2 && !r.pumpSaid) { r.pumpSaid = true; this.say(building ? 'Soft section — he pumps to stay on it until the wave behind stands up' : 'Pumps through the soft section to keep his speed', 'ride'); }
       } else r.pumpT = 0;
-      // near the lip: ease back down before the wave lets go of him
-      if (ff.frac > 0.68) { A = 18 * DEG; inp.paddle = 1; r.carve = 'down'; }
       // the wave has to really be gone (or he's into the channel) before he pulls out
       // (a fat, dying face: slope gone, nothing building behind — that's when he kicks out, not
       // just because the wave got smaller where he is)
       const dying = ff.slope < 0.07 && ff.H < 2.5 && spd < vNeed + 2;
-      this.fadeT = ((ff.H < 1.2 && ff.slope < 0.1) || dying) && behind > 40 && !building ? (this.fadeT || 0) + dt * (dying ? 1.7 : 1) : 0;
+      this.fadeT = ((ff.H < 1.2 && ff.slope < 0.1) || dying) && behind > 40 && !building && !r.cut ? (this.fadeT || 0) + dt * (dying ? 1.7 : 1) : 0;
       const inChannel = dir > 0 && x > this.channel.x - 40, rocks = dir < 0 && x < this.mem.peak.x - 230;
-      if (((inChannel || rocks) && this.phaseT > 3) || this.fadeT > 2.5) { this.setPhase('exit'); this.say(inChannel ? 'Kicks out into the channel' : rocks ? 'Pulls out before the rocks inside' : 'Wave backs off — kicks out', 'ride'); }
-      else if (ahead < 10 && behind < 10 && this.phaseT > 1.5) { A = 22 * DEG; inp.paddle = 1; if (!this._closeoutSaid) { this.say('Section closes out ahead — straightens out', 'warn'); this._closeoutSaid = true; } }
+      if (((inChannel || rocks) && this.phaseT > 3) || this.fadeT > 2.5) { r.cut = null; this.setPhase('exit'); this.say(inChannel ? 'Kicks out into the channel' : rocks ? 'Pulls out before the rocks inside' : 'Wave backs off — kicks out', 'ride'); }
+      else if (ahead < 10 && behind < 10 && this.phaseT > 1.5) { r.cut = null; A = 22 * DEG; inp.paddle = 1; if (!this._closeoutSaid) { this.say('Section closes out ahead — straightens out', 'warn'); this._closeoutSaid = true; } }
     } else if (this.phase === 'exit') {
       // turns up the back of it and settles into the water behind: a drawn-out turn, weight
       // centred (at 40 mph a snap turn with his weight thrown back would throw him)
@@ -587,7 +647,7 @@ export class Expert {
       this.steerTo(sh, 2.6); inp.paddle = 1; return;
     }
     this.overT = 0;
-    this.steerTo(rot(A), this.phase === 'exit' ? 2.2 : this.phase === 'bottomTurn' ? 1.6 : 1.4);
+    this.steerTo(rot(A), this.phase === 'exit' ? 2.2 : this.phase === 'bottomTurn' || r.cut ? 1.7 : 1.4);
   }
 
   // +1 = right (+x, toward the channel), -1 = left. Breaking water on one side means go the other way;
